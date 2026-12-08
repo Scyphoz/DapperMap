@@ -19,7 +19,7 @@ DapperMap adds a live minimap to the Hytale HUD. It combines nearby terrain, a d
 - Creatures that still hold a memory for you to collect flash slowly in a light blue
 - Player head icons drawn from each player's own skin, with or without their helmet, that flash in the attacking colour when a player attacks you in PvP
 - Optional BetterMap waypoint integration
-- Coordinates, bearing, world time and region readouts
+- Coordinates, bearing, world time, real-world local time and region readouts
 - Available in all eight of Hytale's languages, following each player's own game language
 - Fully configurable colours for the frame, text and marker categories
 - Per-player settings with persistent storage
@@ -80,7 +80,7 @@ The compass ring around the map edge has three parts that can each be turned on 
 The Display tab's **Font Size** section resizes DapperMap's text from 75% to 150% of the standard size. Pick a text area from the dropdown, then drag the slider (its size shows to the left of it): the middle is the standard size, left is smaller and right is larger. The slider moves in 5% steps below 100% and 10% steps above it; the commands accept any 5% step.
 
 - **Panel Title:** The DapperMap title at the top of the information panel.
-- **Panel Headings:** The COORDINATES, BEARING, WORLD TIME and REGION headings.
+- **Panel Headings:** The COORDINATES, BEARING, WORLD TIME, LOCAL TIME and REGION headings.
 - **Panel Values:** The coordinates, bearing, time and region text.
 - **Compass Letters:** The N, E, S and W letters. Their dark badges on the compass ring grow and shrink with them.
 
@@ -109,8 +109,16 @@ Individual information rows can be enabled or disabled:
 
 - **Coordinates:** Current world coordinates
 - **Bearing:** Compass bearing and facing direction
-- **World Time:** Current Hytale world time, shown in 12-hour or 24-hour format as chosen by **Clock Format**
+- **World Time:** Current Hytale world time
+- **World Time Format:** Shows World Time as a 12-hour (default) or 24-hour clock
+- **Local Time:** Your real-world time, shown under World Time (off by default)
+- **Local Time Region:** The region whose time Local Time shows, such as Sydney, London or New York (default UTC)
+- **Local Time Format:** Shows Local Time as a 12-hour (default) or 24-hour clock
 - **Region:** The name of the region you are in, as Hytale's world map shows it, in your language (the zone name if there is no region, or the biome name in worlds without zones)
+
+#### Local time
+
+Local Time shows the real-world time for the region you choose, so players in different countries each see their own time. Hytale doesn't tell the server which timezone a player is in, so Local Time starts off: turn it on and pick your region from the **Local Time Region** dropdown (or with `/dappermap info local-timezone`). The dropdown lists 54 regions from west to east, each with its current UTC offset, including half-hour and 45-minute regions such as Sydney, India and Nepal. Daylight saving changes happen automatically, and the server's own timezone makes no difference.
 
 ### Player and creature markers
 
@@ -204,7 +212,7 @@ BetterMap is optional. DapperMap remains fully functional without it.
 The in-game colour editor provides a live preview and lets players customise:
 
 - **Frame:** Map Edge, Cardinal Dashes (the large N, E, S, W dashes and letter badge outlines), Compass Dashes (the small dashes) and Compass Letters
-- **Info Panel:** Background, Title, Headings, and the Coordinates, Bearing, World Time and Region text
+- **Info Panel:** Background, Title, Headings, and the Coordinates, Bearing, World Time, Local Time and Region text
 - **Markers:** Your Locator, Other Players (player dots and player icon outlines), Death Markers, Attacking, Hostile, Neutral and Friendly creatures (creature dots and icon outlines; Attacking also marks players who attack you in PvP), and Uncollected Memories (the slow flash on creatures with a memory to collect)
 
 The editor lists only the colours the player has permission to change, and **Reset All** leaves locked colours unchanged.
@@ -226,11 +234,13 @@ The translations are in `src/main/resources/Server/Languages/<language>/dapperma
 
 The settings interface is divided into Display, Markers, Info Panel, Position, Colours and Integrations tabs (plus Server Limits on the admin page):
 
-- **Display:** Map Appearance, Compass Ring, and Performance (Update Speed and Texture Resolution)
-- **Markers:** Players, Creatures and Other
+- **Display:** Map Appearance, Compass Ring, Font Size, and Performance (Update Speed and Texture Resolution)
+- **Markers:** Players, Creatures, Other and Marker Size
 - **Server Limits (admin page only):** player setting caps and Terrain Images (Terrain Colour Reduction)
 
-Each setting shows a short description directly under its name. Changes can be previewed before they are applied.
+Each setting shows a short description directly under its name, with its control in a column on the right.
+
+The preview beside the settings is your live minimap: it keeps running while the page is open and shows every change straight away, including nearby creatures and terrain. If nothing suitable is nearby, sample markers are shown so you can still judge colours and styles. **Apply** saves your changes; **Cancel** or closing the page puts the minimap back as it was.
 
 If a player lacks permission for a setting, that control is disabled and greyed out. Permission checks are also repeated on the server when changes are applied, so a hidden or forged UI event cannot alter a blocked setting.
 
@@ -324,7 +334,11 @@ All DapperMap commands require a live player context because they operate on a p
 | `/dappermap info coordinates on\|off` | Coordinates |
 | `/dappermap info bearing on\|off` | Bearing |
 | `/dappermap info world-time on\|off` | World Time |
-| `/dappermap info clock-format 12\|24` | Clock Format for World Time |
+| `/dappermap info world-time-format 12\|24` | World Time Format: 12-hour or 24-hour clock |
+| `/dappermap info local-time on\|off` | Local Time (real-world time) |
+| `/dappermap info local-timezone <region>` | Local Time Region, by name (for example `sydney`, `london`, `new-york`) or timezone id (for example `australia/sydney`) |
+| `/dappermap info local-timezone list` | List every Local Time region |
+| `/dappermap info local-time-format 12\|24` | Local Time Format: 12-hour or 24-hour clock |
 | `/dappermap info region on\|off` | Region |
 
 ### Position
@@ -352,7 +366,7 @@ All DapperMap commands require a live player context because they operate on a p
 | `/dappermap colours <target> <R G B>` | Set a colour using decimal RGB channels from 0 to 255 |
 | `/dappermap colours reset <target\|all>` | Reset one colour, or every colour you may change |
 
-Colour targets match the colour editor: `map-edge`, `cardinal-dashes`, `compass-dashes`, `compass-letters`, `panel-background`, `panel-title`, `panel-headings`, `coordinates`, `bearing`, `world-time`, `region`, `locator`, `players`, `death`, `attacking`, `hostile`, `neutral`, `friendly` and `memory`.
+Colour targets match the colour editor: `map-edge`, `cardinal-dashes`, `compass-dashes`, `compass-letters`, `panel-background`, `panel-title`, `panel-headings`, `coordinates`, `bearing`, `world-time`, `local-time`, `region`, `locator`, `players`, `death`, `attacking`, `hostile`, `neutral`, `friendly` and `memory`.
 
 ### Administrator commands
 
@@ -377,7 +391,7 @@ Examples:
 /dappermap admin markers creature-filter hostile
 /dappermap admin markers creature-limit 32
 /dappermap admin markers player-helmets off
-/dappermap admin info clock-format 24
+/dappermap admin info world-time-format 24
 /dappermap admin info alignment centre
 /dappermap admin integration bettermap on
 /dappermap admin colours compass-dashes #57D8D0
@@ -538,7 +552,10 @@ All player nodes start with `dappermap.command.`.
 | `info.coordinates` | Coordinates |
 | `info.bearing` | Bearing |
 | `info.world-time` | World Time |
-| `info.clock-format` | Clock Format |
+| `info.world-time-format` | World Time Format |
+| `info.local-time` | Local Time |
+| `info.local-timezone` | Local Time Region |
+| `info.local-time-format` | Local Time Format |
 | `info.region` | Region |
 
 **Integrations**
