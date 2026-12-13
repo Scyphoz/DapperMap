@@ -50,6 +50,13 @@ public final class DynamicCaveRenderer {
     private static final int SCAN_DOWN = 12, SCAN_UP = 8;
     /** The reference height follows the player's feet only once they are this many blocks away. */
     private static final int REFERENCE_STEP = 2;
+    /**
+     * Cave Map start depth: blocks the player's head must be below Hytale's surface height (its
+     * heightmap, which includes player-built roofs) before the cave view starts. Deep enough that
+     * basements and covered rooms in bases stay on the surface map. Server config CaveMapDepth.
+     */
+    public static final int DEFAULT_CAVE_DEPTH = 10, MIN_CAVE_DEPTH = 4, MAX_CAVE_DEPTH = 64;
+    private static volatile int caveDepth = DEFAULT_CAVE_DEPTH;
     /** Cached chunk images with fluid in them are rebuilt at least this often (fluids have no change counter). */
     private static final long TILE_MAX_AGE_MS = 10_000L;
     /** Cached chunk images kept (about 4 KB each); the cache is emptied when it fills. */
@@ -154,10 +161,13 @@ public final class DynamicCaveRenderer {
     // ---------------------------------------------------------------------------------
 
     /**
-     * 1 underground, 0 in the open, -1 unknown (chunk or heightmap not loaded). Uses how far the
-     * player's head is below the column's surface height (Hytale's heightmap) and the sky light
-     * at their head: deep enough and dark to the sky means underground, which keeps tree canopies,
-     * houses and overhangs on the surface map. Leaving needs a clearly open reading (hysteresis).
+     * 1 underground, 0 in the open, -1 unknown (chunk or heightmap not loaded). Three tests, cheapest
+     * first: the player's head is at least the start depth ({@link #setCaveDepth}, default 10) below
+     * Hytale's surface height (its heightmap); it is dark to the sky; and the blocks right above
+     * are mostly solid ground ({@link #groundAbove}). The heightmap also counts roofs, trees and
+     * leaves, so the last test is what keeps covered rooms and basements under trees on the
+     * surface map: their cover is a thin roof with air or leaves above it, not solid rock.
+     * Leaving needs a clearly open, shallow or thinly covered reading (hysteresis).
      */
     static int undergroundReading(World world, int bx, int by, int bz, boolean wasUnderground) {
         if (world == null) return -1;
@@ -171,16 +181,89 @@ public final class DynamicCaveRenderer {
             if (surface == HeightmapColumn.NO_HEIGHT) return -1;
             int head = by + 1;
             int depth = surface - head;
+            int enter = caveDepth;
+            // Stay underground until a few blocks shallower than the start depth (no flicker at the line).
+            int stay = Math.max(2, enter - 4);
+            if (depth < (wasUnderground ? stay : enter)) return 0; // Too shallow: no light read needed.
             int sky = skyLight(chunks, bx, head, bz);
             if (!wasUnderground) {
-                // Enter: at least 4 blocks under the surface and dark to the sky (8 when light is unknown).
-                return depth >= 4 && (sky >= 0 ? sky <= 4 : depth >= 8) ? 1 : 0;
+                // Enter: dark to the sky (4 blocks deeper again when light is unknown) ...
+                if (!(sky >= 0 ? sky <= 4 : depth >= enter + 4)) return 0;
+                // ... and at least 70% solid ground in the start depth above the head.
+                return groundAbove(chunks, bx, head, surface, bz, enter, (enter * 7 + 9) / 10);
             }
-            // Stay until close to the surface or clearly lit by the sky.
-            return depth >= 2 && (sky < 0 || sky <= 9) ? 1 : 0;
+            // Stay until clearly lit by the sky, or the cover above thins to under half of the stay depth.
+            if (sky >= 0 && sky > 9) return 0;
+            int reading = groundAbove(chunks, bx, head, surface, bz, stay, (stay + 1) / 2);
+            return reading < 0 ? 1 : reading; // Unknown cover: keep the cave view.
         } catch (RuntimeException | LinkageError unavailable) {
             return -1;
         }
+    }
+
+    /** Columns tested for ground cover: the player's and four around it, 2 blocks away. */
+    private static final int[] COVER_X = {0, 2, -2, 0, 0}, COVER_Z = {0, 0, 0, 2, -2};
+
+    /**
+     * 1 when at least 3 of the 5 test columns have {@code need} or more solid ground blocks (ones
+     * that collide and are opaque, so leaves, glass and plants don't count) in the {@code span}
+     * blocks from the ceiling up; 0 when they don't; -1 when the sections can't be read. Counting
+     * starts at the ceiling, so tall caverns count their rock roof, not the air under it. Several
+     * columns, so a ladder shaft or one thick wall beside the player doesn't decide it. At most a
+     * few hundred block reads (cached flags, one section lookup per 32 blocks), every 500 ms and
+     * only while the depth and darkness tests pass.
+     */
+    private static int groundAbove(ChunkStore chunks, int bx, int head, int surface, int bz, int span, int need) {
+        int covered = 0, unknown = 0;
+        for (int c = 0; c < COVER_X.length; c++) {
+            int solid = solidAbove(chunks, bx + COVER_X[c], head, surface, bz + COVER_Z[c], span, need);
+            if (solid < 0) unknown++;
+            else if (solid >= need) covered++;
+            if (covered >= 3) return 1;                          // Majority reached: stop early.
+            if (COVER_X.length - c - 1 + covered < 3 && unknown == 0) return 0; // Can't reach it.
+        }
+        return unknown >= 3 ? -1 : covered >= 3 ? 1 : 0;
+    }
+
+    /** Blocks above the head searched for a ceiling before a column counts as open. */
+    private static final int CEILING_SEARCH = 32;
+
+    /**
+     * Solid ground blocks (collide and opaque) in one column, in the {@code span} blocks from its
+     * ceiling (the first solid block above {@code head}, searched up to the surface height or
+     * {@link #CEILING_SEARCH} blocks) upward; counting stops once {@code need} is reached. 0 for
+     * an open column, -1 when a section isn't loaded.
+     */
+    private static int solidAbove(ChunkStore chunks, int bx, int head, int surface, int bz, int span, int need) {
+        int solid = 0;
+        int sectionY = Integer.MIN_VALUE;
+        BlockSection blocks = null;
+        int ceilingLimit = Math.min(WORLD_HEIGHT - 1, Math.min(surface, head + CEILING_SEARCH));
+        int top = ceilingLimit; // Until the ceiling is found; then ceiling + span - 1.
+        boolean ceiling = false;
+        for (int y = head + 1; y <= top && solid < need; y++) {
+            if (y >> 5 != sectionY) { // Next 32-block section: one lookup per section, not per block.
+                sectionY = y >> 5;
+                Ref<ChunkStore> section = chunks.getChunkSectionReference(bx >> 5, sectionY, bz >> 5);
+                if (section == null || !section.isValid()) return -1;
+                blocks = section.getStore().getComponentConcurrent(section, BlockSection.getComponentType());
+                if (blocks == null) return -1;
+            }
+            int flags = blockClass(blocks.get(bx & 31, y & 31, bz & 31));
+            if ((flags & HeightmapColumn.CLASS_COLLIDES) != 0 && (flags & HeightmapColumn.CLASS_OPAQUE) != 0) {
+                if (!ceiling) { // First solid block: count the span from here up.
+                    ceiling = true;
+                    top = Math.min(WORLD_HEIGHT - 1, y + span - 1);
+                }
+                solid++;
+            }
+        }
+        return solid;
+    }
+
+    /** Sets the Cave Map start depth (server config CaveMapDepth); takes effect on the next check. */
+    public static void setCaveDepth(int blocks) {
+        caveDepth = DapperMapUtil.clamp(blocks, MIN_CAVE_DEPTH, MAX_CAVE_DEPTH);
     }
 
     /** Sky light (0..15) at a block, or -1 when its section or light isn't available. */

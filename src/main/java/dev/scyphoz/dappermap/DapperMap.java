@@ -48,6 +48,8 @@ public class DapperMap extends JavaPlugin {
         DapperMapUtil.setPngCompression(config.get().getPngCompressionLevel());
         // Colour limit for full-colour terrain images (0 = full colour).
         DynamicMinimapRenderer.setTerrainColours(config.get().getTerrainColours());
+        // Cave Map start depth below Hytale's surface height.
+        dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer.setCaveDepth(config.get().getCaveMapDepth());
         this.sessions.setDataDirectory(this.getDataDirectory());
         // Creature face icons saved between restarts (render pool I/O only; size-capped).
         DynamicCreatureIcons.configureDiskCache(

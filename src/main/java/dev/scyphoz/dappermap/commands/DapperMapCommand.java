@@ -699,7 +699,7 @@ public class DapperMapCommand extends AbstractPlayerCommand {
     }
 
     /**
-     * {@code /mm admin limit [speed|resolution|zoom|creatures <value|none> | colours <off|32..256>]}. Saves the config and
+     * {@code /mm admin limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256>]}. Saves the config and
      * re-applies the limits to every live minimap; players' saved settings are kept.
      */
     private String adminLimit(String arguments, Lang l) {

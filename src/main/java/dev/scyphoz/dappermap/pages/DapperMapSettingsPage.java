@@ -1255,7 +1255,7 @@ public final class DapperMapSettingsPage
 
     /**
      * True when a row's control is unavailable: minimap off, a setting it depends on off (see each
-     * row's {@code requires}), or BetterMap (or its cave mode) missing.
+     * row's {@code requires}), or BetterMap missing.
      */
     private boolean isDropdownDisabled(String id, DynamicMinimapSetting settings) {
         if (!settings.enabled) return true;

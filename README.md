@@ -60,6 +60,17 @@ Players can configure:
 - **Interface scale:** Scales the complete map and information display from 75% to 160% without changing the world area being shown.
 - **Map shape:** Selects a circular or square minimap.
 
+### Cave Map
+
+With **Cave Map** on (Display tab, on by default), the minimap switches to a cave view while you are underground and back to the surface map when you come out. DapperMap builds the cave view itself from the world's loaded blocks, for the area the minimap shows plus a small margin, so no other mod is needed.
+
+- Each spot shows the walkable floor nearest your height, in Hytale's block colours: brighter where the floor is above you, darker where it is below. Rock at head height is drawn dark, and water and lava are tinted with their own colours.
+- The view follows your height in 2-block steps, so walking over uneven floors doesn't redraw the map at every block. Mining or building nearby shows on the next refresh.
+- "Underground" means at least 10 blocks below Hytale's surface height, with little daylight, under a ceiling that is mostly solid ground (at least 7 of the 10 blocks from the ceiling up are solid, opaque blocks). Trees, houses, covered rooms and basements under trees or thin roofs keep the surface map. Server owners can change the depth with `CaveMapDepth` in the config. Switching waits for two matching checks (about a second), so cave mouths don't flicker.
+- Only loaded chunks are read: Cave Map never makes the server load or generate terrain.
+- When the BetterMap integration is on and BetterMap is installed, the cave view uses the same colours as BetterMap's cave map. BetterMap's own large map is unchanged.
+- Administrators can switch Cave Map off for every player with the **Cave Map** server limit (`/dappermap admin limit caves off` or the admin page). Players keep their own choice and use it again when the limit is lifted.
+
 ### Rotation and compass
 
 DapperMap supports two orientation modes:
@@ -122,7 +133,7 @@ Local Time shows the real-world time for the region you choose, so players in di
 
 ### Player and creature markers
 
-DapperMap can show nearby players and creatures as colour-coded markers. Player markers follow the same visibility rules as Hytale's world map: players the viewer has hidden, spectating players (unless the viewer is also spectating) and all players in worlds whose gameplay config hides players are not shown.
+DapperMap can show nearby players and creatures as colour-coded markers. Player markers follow the same visibility rules as Hytale's world map: players the viewer has hidden, spectating players (unless the viewer is also spectating) and all players in worlds whose gameplay config hides players are not shown. Player privacy set for the world map by other mods is followed too: when BetterMap is installed, its Hide Players options (global and personal, including the admin override) and its player radar range decide which players DapperMap shows, whether or not the BetterMap integration is turned on.
 
 Creature markers are colour-coded by threat:
 
@@ -199,11 +210,11 @@ DapperMap can display supported markers from Hytale's native world map, includin
 
 ### BetterMap integration
 
-If BetterMap is installed and detected, DapperMap can display that player's BetterMap waypoints and waypoint icons. The integration can be enabled or disabled independently for each player or in the administrator defaults.
+If BetterMap is installed and detected, DapperMap can display that player's BetterMap waypoints and waypoint icons, and Cave Map uses BetterMap's cave colours. The integration can be enabled or disabled independently for each player or in the administrator defaults.
 
-The master integration, waypoint-marker and cave-terrain switches are separate. Cave terrain additionally requires BetterMap cave mode to be active for the player.
+The master integration and waypoint-marker switches are separate. Cave terrain on the minimap comes from DapperMap's own **Cave Map** (see Cave Map); BetterMap's cave mode isn't used, and BetterMap's own large map is unchanged.
 
-Waypoints respect BetterMap's own options for hiding personal or global waypoints, and each waypoint is shown only once. With the BetterMap integration and its waypoint-marker switch on, waypoints use BetterMap's icons; otherwise they are shown with the Hytale world-map markers (when those are enabled). BetterMap's player radar is not shown, because DapperMap draws players itself.
+Waypoints respect BetterMap's own options for hiding personal or global waypoints, and each waypoint is shown only once. With the BetterMap integration and its waypoint-marker switch on, waypoints use BetterMap's icons; otherwise they are shown with the Hytale world-map markers (when those are enabled). BetterMap's player radar is not shown, because DapperMap draws players itself; its range and BetterMap's Hide Players options still decide which players appear (see Player and creature markers).
 
 BetterMap is optional. DapperMap remains fully functional without it.
 
@@ -293,6 +304,7 @@ All DapperMap commands require a live player context because they operate on a p
 | `/dappermap display scale <75..160>` | Interface Scale |
 | `/dappermap display shape circle\|square` | Map Shape |
 | `/dappermap display rotation north\|player` | Map Rotation: North Up or Player Facing |
+| `/dappermap display cave-map on\|off` | Cave Map: a cave view while underground |
 | `/dappermap display compass-letters on\|off` | Compass Letters (N, E, S, W) |
 | `/dappermap display compass-dashes on\|off` | Compass Dashes (the small dashes around the map edge) |
 | `/dappermap display cardinal-dashes on\|off` | Cardinal Dashes (the large N, E, S, W dashes) |
@@ -354,7 +366,6 @@ All DapperMap commands require a live player context because they operate on a p
 | `/dappermap integration worldmap on\|off` | Hytale World Map Markers |
 | `/dappermap integration bettermap on\|off` | The BetterMap integration |
 | `/dappermap integration bettermap-markers on\|off` | BetterMap Markers |
-| `/dappermap integration bettermap-caves on\|off` | BetterMap Cave Mode; BetterMap cave mode must already be active |
 
 ### Colours
 
@@ -404,6 +415,7 @@ Server controls (admin only):
 | --- | --- |
 | `/dappermap admin limit` | Show the server limits and terrain colour reduction |
 | `/dappermap admin limit speed\|resolution\|zoom\|creatures <value\|none>` | Cap a setting for every player (`none` removes the cap). Players keep their own choice and use it again if the limit is lifted |
+| `/dappermap admin limit caves on\|off` | Cave Map for every player: `on` (the default) lets each player choose, `off` switches it off for everyone. Players keep their own choice |
 | `/dappermap admin limit colours off\|32\|64\|96\|128\|192\|256` | Terrain Colour Reduction for every player (`off` sends exact colours) |
 | `/dappermap admin stats` | Show DapperMap server load figures |
 | `/dappermap admin load-shedding on\|off` | Step live minimaps down one update speed while the server is busy |
@@ -511,6 +523,7 @@ All player nodes start with `dappermap.command.`.
 | `display.scale` | Interface Scale |
 | `display.shape` | Map Shape |
 | `display.rotation` | Map Rotation |
+| `display.cave-map` | Cave Map |
 | `display.compass-letters` | Compass Letters |
 | `display.compass-dashes` | Compass Dashes |
 | `display.cardinal-dashes` | Cardinal Dashes |
@@ -565,7 +578,6 @@ All player nodes start with `dappermap.command.`.
 | `integration.worldmap` | Hytale World Map Markers |
 | `integration.bettermap` | The BetterMap integration |
 | `integration.bettermap-markers` | BetterMap Markers |
-| `integration.bettermap-caves` | BetterMap Cave Mode |
 
 **Colours**
 
@@ -605,6 +617,8 @@ The main `dappermap_minimap.json` file contains the initial mod-level defaults:
 | `DefaultRadiusBlocks` | `96` | Initial zoom radius |
 | `ShowCoordinates` | `true` | Initial coordinate-readout state |
 | `GrantPlayerSettingsByDefault` | `true` | Whether player permissions are granted through Hytale's default player group |
+| `CaveMapAllowed` | `true` | Cave Map server limit: `true` lets each player use their own Cave Map setting, `false` switches it off for everyone. Best changed with `/dappermap admin limit caves` or the admin page |
+| `CaveMapDepth` | `10` | Cave Map start depth: how many blocks a player's head must be below Hytale's surface height before the cave view starts (4 to 64). It also sets how thick the solid ceiling must be (70% of this many blocks). Raise it if covered rooms or basements in bases still switch to the cave view |
 | `TerrainColours` | `0` | Terrain Colour Reduction: `0` is off (exact colours), otherwise 32 to 256 colours. Best changed with `/dappermap admin limit colours` or the admin page |
 
 The administrator settings page provides the full set of operational defaults. These are stored independently from the bootstrap configuration.

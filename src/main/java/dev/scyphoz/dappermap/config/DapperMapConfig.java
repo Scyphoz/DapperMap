@@ -182,6 +182,8 @@ public class DapperMapConfig {
     private int pngCompressionLevel = dev.scyphoz.dappermap.util.DapperMapUtil.DEFAULT_PNG_COMPRESSION;
     /** Colours kept in full-colour terrain images (32..256); 0 (the default) sends full colour. */
     private int terrainColours = 0;
+    /** Cave Map: blocks a player's head must be below Hytale's surface height before the cave view starts. */
+    private int caveMapDepth = dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer.DEFAULT_CAVE_DEPTH;
 
     /** Terrain colour reduction choices for the admin page and {@code admin limit colours} (0 = off). */
     public static final int[] TERRAIN_COLOUR_CHOICES = {0, 32, 64, 96, 128, 192, 256};
@@ -308,6 +310,8 @@ public class DapperMapConfig {
     public long getCreatureIconDiskCacheBytes() { return clamp(this.creatureIconDiskCacheMb, 1, 512) * 1024L * 1024L; }
     public int getPngCompressionLevel() { return clamp(this.pngCompressionLevel, 1, 9); }
     public int getTerrainColours() { return normaliseTerrainColours(this.terrainColours); }
+    /** Cave Map start depth in blocks below Hytale's surface height (4..64). */
+    public int getCaveMapDepth() { return clamp(this.caveMapDepth, dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer.MIN_CAVE_DEPTH, dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer.MAX_CAVE_DEPTH); }
     /** Sets the terrain colour reduction (0 = off, else 32..256); callers save the config and update the renderer. */
     public void setTerrainColours(int colours) { this.terrainColours = normaliseTerrainColours(colours); }
     /** 0 (off) or 32..256. */
@@ -419,6 +423,12 @@ public class DapperMapConfig {
                         new KeyedCodec<>("TerrainColours", Codec.INTEGER),
                         (config, value, extraInfo) -> config.terrainColours = value,
                         (config, extraInfo) -> config.getTerrainColours()
+                )
+                .add()
+                .append(
+                        new KeyedCodec<>("CaveMapDepth", Codec.INTEGER),
+                        (config, value, extraInfo) -> config.caveMapDepth = value,
+                        (config, extraInfo) -> config.getCaveMapDepth()
                 )
                 .add()
                 .build();

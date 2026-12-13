@@ -66,10 +66,10 @@ public final class DynamicMinimapSetting {
     public int rotationMode = 0;
     /**
      * Cave Map: while underground, the minimap shows DapperMap's own cave view (see
-     * DynamicCaveRenderer) instead of surface terrain. Off by default; an admin can switch it off
+     * DynamicCaveRenderer) instead of surface terrain. On by default; an admin can switch it off
      * for everyone with the Cave Map server limit (the player's own choice is kept).
      */
-    public boolean caveMap = false;
+    public boolean caveMap = true;
     public int zoomBlocks = 96;
     /** Logical Hytale UI size of the minimap viewport. */
     public int sizePixels = 240; // Mod default (was 220 before 3.2.1); sparse settings files follow it unless changed.

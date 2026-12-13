@@ -95,7 +95,7 @@ public final class DynamicMinimapSession {
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
                     DapperMapUtil.daemonThreads("DapperMap-Heartbeat"));
 
-    /** Shared scheduler for DapperMap's periodic housekeeping (e.g. cave image pruning). */
+    /** Shared scheduler for DapperMap's periodic housekeeping (the server load sampler). */
     public static java.util.concurrent.ScheduledExecutorService heartbeat() { return HEARTBEAT; }
 
     public static void shutdownRendering() {
