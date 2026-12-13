@@ -35,7 +35,13 @@ public final class NativeWorldMapIntegration {
     // Death Marker switch below). "BetterMapPlayerRadar" is
     // BetterMap's own player-position provider: DapperMap draws players itself
     // (honouring the Other Players toggle), so radar icons would only duplicate them.
-    private static final Set<String> EXCLUDED = Set.of("playerIcons", "BetterMapPlayerRadar");
+    // "players" is a second player-marker key BetterMap's privacy code also handles.
+    private static final Set<String> EXCLUDED = Set.of(
+            "playerIcons", "players", "BetterMapPlayerRadar");
+    /** Player-marker provider keys: Hytale's own, and the alternative BetterMap also treats as one. */
+    private static final String PLAYERS_PROVIDER = "playerIcons", PLAYERS_PROVIDER_ALT = "players";
+    /** BetterMap's player radar provider, and its marker ids ("PlayerRadar-" + the player's UUID). */
+    private static final String RADAR_PROVIDER = "BetterMapPlayerRadar", RADAR_MARKER_PREFIX = "PlayerRadar-";
     /** Hytale's death-marker provider key (BetterMap wraps it under the same key). */
     public static final String DEATH_PROVIDER = "death";
     /** BetterMap swaps Hytale's "personal"/"shared" waypoint providers for this one. */
@@ -184,13 +190,13 @@ public final class NativeWorldMapIntegration {
      * thread. The public getMarkerOverridesView() only works on the world map's own thread, so
      * the private field is read instead; null (no overrides applied) if it is ever renamed.
      */
-    private static final java.lang.reflect.Field OVERRIDES_FIELD = overridesField();
+    private static final java.lang.reflect.Field OVERRIDES_FIELD = privateField(WorldMapManager.class, "markerOverrides", Map.class);
 
-    private static java.lang.reflect.Field overridesField() {
+    /** A private field of {@code owner} made readable, or null if it is missing or no longer a {@code type}. */
+    private static java.lang.reflect.Field privateField(Class<?> owner, String name, Class<?> type) {
         try {
-            java.lang.reflect.Field field = com.hypixel.hytale.server.core.universe.world.worldmap.WorldMapManager.class
-                    .getDeclaredField("markerOverrides");
-            if (!Map.class.isAssignableFrom(field.getType())) return null;
+            java.lang.reflect.Field field = owner.getDeclaredField(name);
+            if (!type.isAssignableFrom(field.getType())) return null;
             field.setAccessible(true);
             return field;
         } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
@@ -216,6 +222,121 @@ public final class NativeWorldMapIntegration {
         String name = marker.name.messageId != null ? marker.name.messageId : marker.name.rawText;
         MapMarkerOverride override = name == null ? null : overrides.get(name);
         return override != null && override.icon() != null ? override.icon() : marker.markerImage;
+    }
+
+    // ---------------------------------------------------------------------------------
+    // World-map player rules (player privacy from Hytale, BetterMap or other mods)
+    // ---------------------------------------------------------------------------------
+
+    /**
+     * Which other players the world map would show one viewer. DapperMap draws players itself,
+     * so it follows the same rules Hytale's player-marker provider (OtherPlayersMarkerProvider)
+     * and BetterMap's radar apply, whether or not BetterMap is installed or its integration is on:
+     * <ul>
+     *   <li>{@code none}: the world has no player-marker provider (BetterMap removes it to hide
+     *       players world-wide), so no players at all;</li>
+     *   <li>{@code filter}: the viewer's map player filter (true = hidden), which BetterMap sets
+     *       for its global and personal Hide Players settings;</li>
+     *   <li>{@code radar}: BetterMap radar mode: only the players its radar gives this viewer
+     *       (range, personal and global hide, admin override).</li>
+     * </ul>
+     */
+    public record PlayerMapRules(boolean none, Predicate<PlayerRef> filter, Set<java.util.UUID> radar) {
+        /** No restriction beyond DapperMap's own checks (the usual case). */
+        public static final PlayerMapRules OPEN = new PlayerMapRules(false, null, null);
+        private static final PlayerMapRules NONE = new PlayerMapRules(true, null, null);
+
+        /** True when the world map would show {@code other} to this viewer. */
+        public boolean allows(PlayerRef other) {
+            if (this.none) return false;
+            if (this.radar != null) return this.radar.contains(other.getUuid());
+            if (this.filter == null) return true;
+            try {
+                return !this.filter.test(other);
+            } catch (RuntimeException failed) {
+                return false; // A failing privacy filter hides the player (fail closed).
+            }
+        }
+    }
+
+    /** WorldMapTracker.markerTracker, which holds the viewer's map player filter (no public getter). */
+    private static final java.lang.reflect.Field MARKER_TRACKER_FIELD = privateField(
+            com.hypixel.hytale.server.core.universe.world.WorldMapTracker.class, "markerTracker",
+            com.hypixel.hytale.server.core.universe.world.worldmap.markers.MapMarkerTracker.class);
+
+    /** How long a viewer's radar answer is reused (BetterMap refreshes its radar data periodically). */
+    private static final long RADAR_REFRESH_MS = 1000L;
+    /** A viewer's last radar answer: the world and provider asked, when, and the players it allowed. */
+    private record RadarLookup(World world, Object provider, long atMs, Set<java.util.UUID> players) { }
+    private static final Map<java.util.UUID, RadarLookup> RADAR = new ConcurrentHashMap<>();
+
+    /**
+     * The world-map player rules for one viewer (see {@link PlayerMapRules}). World thread: called
+     * once per marker scan; the radar provider is asked at most once a second per viewer.
+     */
+    public static PlayerMapRules playerMapRules(World world, Player viewer, PlayerRef viewerRef) {
+        if (world == null || viewerRef == null) return PlayerMapRules.OPEN;
+        Map<String, WorldMapManager.MarkerProvider> providers;
+        try {
+            providers = world.getWorldMapManager().getMarkerProviders();
+        } catch (RuntimeException unavailable) {
+            return PlayerMapRules.OPEN;
+        }
+        // Player markers still provided: only the viewer's own map filter can hide players.
+        if (providers.containsKey(PLAYERS_PROVIDER) || providers.containsKey(PLAYERS_PROVIDER_ALT)) {
+            Predicate<PlayerRef> filter = playerMapFilter(viewerRef);
+            return filter == null ? PlayerMapRules.OPEN : new PlayerMapRules(false, filter, null);
+        }
+        WorldMapManager.MarkerProvider radar = providers.get(RADAR_PROVIDER);
+        if (radar == null || viewer == null) return PlayerMapRules.NONE; // World map shows no players.
+        return new PlayerMapRules(false, null, radarPlayers(world, viewer, viewerRef.getUuid(), radar));
+    }
+
+    /** The viewer's map player filter (null = none, or unreadable on this server build). */
+    private static Predicate<PlayerRef> playerMapFilter(PlayerRef viewer) {
+        if (MARKER_TRACKER_FIELD == null) {
+            DapperMapUtil.logInfoOnce("playerMapFilter",
+                    "DapperMap: map player filter unavailable on this server; player privacy filters are not applied.");
+            return null;
+        }
+        try {
+            var tracker = viewer.getWorldMapTracker();
+            Object markers = tracker == null ? null : MARKER_TRACKER_FIELD.get(tracker);
+            return markers instanceof com.hypixel.hytale.server.core.universe.world.worldmap.markers.MapMarkerTracker
+                    markerTracker ? markerTracker.getPlayerMapFilter() : null;
+        } catch (ReflectiveOperationException | RuntimeException unreadable) {
+            return null;
+        }
+    }
+
+    /**
+     * Players BetterMap's radar shows this viewer, read from the UUIDs in its marker ids. Cached
+     * for {@link #RADAR_REFRESH_MS}; an empty set (shows nobody) when the radar fails.
+     */
+    private static Set<java.util.UUID> radarPlayers(World world, Player viewer, java.util.UUID viewerId,
+                                                    WorldMapManager.MarkerProvider radar) {
+        if (viewerId == null) return Set.of();
+        long now = System.currentTimeMillis();
+        RadarLookup last = RADAR.get(viewerId);
+        if (last != null && last.world() == world && last.provider() == radar && now - last.atMs() < RADAR_REFRESH_MS) {
+            return last.players();
+        }
+        Set<java.util.UUID> players = new java.util.HashSet<>();
+        try {
+            radar.update(world, viewer, collector(marker -> {
+                String id = marker.id;
+                if (id == null || !id.startsWith(RADAR_MARKER_PREFIX)) return;
+                try {
+                    players.add(java.util.UUID.fromString(id.substring(RADAR_MARKER_PREFIX.length())));
+                } catch (IllegalArgumentException notAPlayer) {
+                    // Some other id format: ignored.
+                }
+            }));
+        } catch (RuntimeException | LinkageError failed) {
+            players.clear(); // Fail closed: show no players until the radar answers again.
+        }
+        DapperMapUtil.putBounded(RADAR, viewerId, new RadarLookup(world, radar, now, players), 1024);
+        return players;
     }
 
     // ---------------------------------------------------------------------------------
@@ -300,17 +421,22 @@ public final class NativeWorldMapIntegration {
 
     /** Drops a departed player's off-thread lookups (and the World references they hold). */
     public static void forgetPlayer(java.util.UUID uuid) {
-        if (uuid != null) OFF_THREAD.keySet().removeIf(key -> uuid.equals(key.viewer()));
+        if (uuid != null) {
+            OFF_THREAD.keySet().removeIf(key -> uuid.equals(key.viewer()));
+            RADAR.remove(uuid);
+        }
     }
 
-    /** Drops off-thread lookups for a removed world. */
+    /** Drops off-thread lookups and radar answers for a removed world. */
     public static void clearWorld(World world) {
         OFF_THREAD.values().removeIf(lookup -> lookup.world() == world);
+        RADAR.values().removeIf(lookup -> lookup.world() == world);
     }
 
     /** Plugin shutdown: forget every lookup and stop the marker threads. */
     public static void shutdown() {
         OFF_THREAD.clear();
+        RADAR.clear();
         MARKER_EXECUTOR.shutdownNow();
         PASS_EXECUTOR.shutdownNow();
     }

@@ -244,17 +244,22 @@ public final class DynamicEntityScanner {
     /**
      * Mirrors Hytale's own world-map player rules (OtherPlayersMarkerProvider): players are
      * omitted when the world hides them, when the viewer has them hidden, or when they are
-     * spectating and the viewer is not. Built once per scan so per-player checks stay cheap.
+     * spectating and the viewer is not. Also follows the world map's player privacy (the
+     * viewer's map player filter, and BetterMap's Hide Players and radar; see
+     * NativeWorldMapIntegration.PlayerMapRules). Built once per scan so per-player checks stay cheap.
      */
     static final class PlayerVisibility {
         private final java.util.UUID viewer;
         private final com.hypixel.hytale.server.core.entity.entities.player.HiddenPlayersManager hidden;
         private final boolean viewerSpectating;
+        /** World-map player privacy (map filter, BetterMap Hide Players / radar); OPEN = none. */
+        private final dev.scyphoz.dappermap.integration.NativeWorldMapIntegration.PlayerMapRules mapRules;
 
         private PlayerVisibility(java.util.UUID viewer,
                                  com.hypixel.hytale.server.core.entity.entities.player.HiddenPlayersManager hidden,
-                                 boolean viewerSpectating) {
-            this.viewer = viewer; this.hidden = hidden; this.viewerSpectating = viewerSpectating;
+                                 boolean viewerSpectating,
+                                 dev.scyphoz.dappermap.integration.NativeWorldMapIntegration.PlayerMapRules mapRules) {
+            this.viewer = viewer; this.hidden = hidden; this.viewerSpectating = viewerSpectating; this.mapRules = mapRules;
         }
 
         /** Null means no other players may be shown to this viewer at all. */
@@ -264,8 +269,12 @@ public final class DynamicEntityScanner {
                 if (world != null && !world.getGameplayConfig().getWorldMapConfig().isDisplayPlayers()) return null;
                 PlayerRef viewer = store.getComponent(viewerRef, PlayerRef.getComponentType());
                 if (viewer == null) return null; // Cannot evaluate privacy: fail closed.
+                // The same player privacy the world map applies (incl. BetterMap's), once per scan.
+                var mapRules = dev.scyphoz.dappermap.integration.NativeWorldMapIntegration.playerMapRules(
+                        world, store.getComponent(viewerRef, Player.getComponentType()), viewer);
+                if (mapRules.none()) return null; // The world map shows no players: skip the player scan.
                 return new PlayerVisibility(viewer.getUuid(), viewer.getHiddenPlayersManager(),
-                        store.getComponent(viewerRef, Spectating.getComponentType()) != null);
+                        store.getComponent(viewerRef, Spectating.getComponentType()) != null, mapRules);
             } catch (RuntimeException ignored) {
                 return null;
             }
@@ -274,7 +283,8 @@ public final class DynamicEntityScanner {
         boolean visible(PlayerRef other, boolean otherSpectating) {
             if (other == null || other.getUuid() == null || other.getUuid().equals(this.viewer)) return false;
             if (otherSpectating && !this.viewerSpectating) return false;
-            return this.hidden == null || !this.hidden.isPlayerHidden(other.getUuid());
+            if (this.hidden != null && this.hidden.isPlayerHidden(other.getUuid())) return false;
+            return this.mapRules.allows(other);
         }
     }
 
