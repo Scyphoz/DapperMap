@@ -1,32 +1,23 @@
 package dev.scyphoz.dappermap.integration;
 
 import com.hypixel.hytale.common.plugin.PluginIdentifier;
-import com.hypixel.hytale.math.util.ChunkUtil;
-import com.hypixel.hytale.protocol.packets.worldmap.MapImage;
-import com.hypixel.hytale.server.core.universe.world.World;
-import com.hypixel.hytale.server.core.entity.entities.Player;
 import com.hypixel.hytale.server.core.plugin.PluginBase;
 import com.hypixel.hytale.server.core.plugin.PluginManager;
 import dev.scyphoz.dappermap.dynamic.DynamicAssetPublisher;
 import dev.scyphoz.dappermap.util.DapperMapUtil;
 import java.io.IOException;
 import java.io.InputStream;
-import java.lang.reflect.Method;
 import java.util.Map;
-import java.util.LinkedHashMap;
-import java.util.function.LongSupplier;
-import java.util.function.Predicate;
-import java.util.function.Supplier;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CompletableFuture;
-import java.util.function.BiFunction;
 
 /**
  * Optional BetterMap compatibility layer.
  *
- * DapperMap deliberately does not link against BetterMap at compile time. Cave mode and
- * BetterMap's icons are reached reflectively through its own plugin class loader, and its
- * waypoints arrive through its world-map provider, keeping DapperMap usable as a standalone mod.
+ * DapperMap deliberately does not link against BetterMap at compile time. BetterMap's icons and
+ * cave colours are read reflectively through its own plugin class loader, and its waypoints
+ * arrive through its world-map provider, keeping DapperMap usable as a standalone mod. Cave
+ * terrain is DapperMap's own (Cave Map, see DynamicCaveRenderer); BetterMap's cave mode is no
+ * longer used.
  */
 public final class BetterMapIntegration {
     private static final PluginIdentifier BETTERMAP_ID =
@@ -97,7 +88,7 @@ public final class BetterMapIntegration {
     /**
      * BetterMap's class loader when an enabled BetterMap is installed, else null. Only the plugin
      * itself is required: DapperMap reads waypoints through BetterMap's world-map provider and
-     * resolves the cave-mode methods separately, so a change to an unrelated BetterMap class
+     * needs nothing else from BetterMap at start-up, so a change to an unrelated BetterMap class
      * (previously WaypointManager.getUserMarkers, never called) can no longer switch the whole
      * integration off.
      */
@@ -128,277 +119,43 @@ public final class BetterMapIntegration {
         resolvedLoader = null;
     }
 
+    // ---------------------------------------------------------------------------------
+    // Cave palette for DapperMap's own Cave Map
+    // ---------------------------------------------------------------------------------
+
+    /** BetterMap's cave colour constants read for DynamicCaveRenderer's palette slots, in order. */
+    private static final String[] PALETTE_FIELDS = {"COLOR_FLOOR_HIGH", "COLOR_FLOOR_MID", "COLOR_FLOOR_LOW",
+            "COLOR_WALL_SOLID", "COLOR_AIR_SPACE", "COLOR_LAVA_CORE", "COLOR_WATER_SHALLOW", "COLOR_WATER_DEEP"};
+    private static volatile ClassLoader paletteLoader;
+    private static volatile int[] palette;
+
     /**
-     * Shared cave images. The cap starts at 512 and grows with demand (one cave buffer is
-     * (4 x zoom / 32 + 1)^2 chunks: 169 at zoom 96, 1089 at zoom 256) up to 4096 entries, about
-     * 2 MB of 16x16 images at the default image scale; it shrinks back as demand falls.
+     * The colours BetterMap's cave map uses, as ARGB in DynamicCaveRenderer's palette order
+     * (floor above / level / below, rock, open space, lava, shallow and deep water), or null when
+     * BetterMap isn't installed or its colours can't be read. Read at runtime from the installed
+     * BetterMap (nothing of BetterMap is copied into DapperMap) and cached per BetterMap load.
      */
-    private static final BoundedImageRequests<Key, MapImage> IMAGES =
-            new BoundedImageRequests<>(512, 4096, 16, 8, 100L, 30000L, System::currentTimeMillis);
-
-    // Cave-builder failure back-off. A BetterMap built against another server version can throw
-    // LinkageError (NoSuchMethodError and so on) on every build; without a latch each render would
-    // start up to 8 builds per 100 ms, all failing.
-    /** Latched on a LinkageError: cave mode is off until BetterMap's class loader changes. */
-    private static volatile boolean caveBuilderBroken;
-    /** Consecutive failed builds (any success resets it). */
-    private static final java.util.concurrent.atomic.AtomicInteger caveFailures = new java.util.concurrent.atomic.AtomicInteger();
-    /** No new cave builds start before this time (repeated ordinary failures). */
-    private static volatile long caveRetryAtMs;
-    private static final int CAVE_FAILURE_BURST = 16;
-    private static final long CAVE_BACKOFF_MS = 5000L, CAVE_BACKOFF_MAX_MS = 60000L;
-
-    /** Records a failed cave build: a LinkageError latches, other repeats back off up to 60 s. */
-    private static void caveBuildFailed(Throwable failure) {
-        Throwable cause = failure;
-        for (int depth = 0; cause != null && depth < 16; ++depth, cause = cause.getCause()) {
-            if (cause instanceof LinkageError) {
-                if (!caveBuilderBroken) {
-                    caveBuilderBroken = true;
-                    DapperMapUtil.logFailure("BetterMap cave builder (incompatible with this server; cave terrain off until BetterMap reloads)", failure);
-                }
-                return;
-            }
-        }
-        int failures = caveFailures.incrementAndGet();
-        if (failures % CAVE_FAILURE_BURST == 0) {
-            // 5 s after 16 failures in a row, 10 s after 32, ... capped at 60 s.
-            long delay = Math.min(CAVE_BACKOFF_MAX_MS, CAVE_BACKOFF_MS * (failures / CAVE_FAILURE_BURST));
-            caveRetryAtMs = System.currentTimeMillis() + delay;
-            DapperMapUtil.logFailure("BetterMap cave builder (repeated failures; backing off)", failure);
-        }
-    }
-
-    /** Records a finished cave build; the volatile write only happens after failures. */
-    private static void caveBuildSucceeded() {
-        if (caveFailures.get() != 0) caveFailures.set(0);
-    }
-    private static volatile ClassLoader caveLoader;
-    private static volatile Method managerInstance, enabled, state, underground, renderY, verticalRange, build, image;
-
-    /** BetterMap's own global and per-player cave-mode switch. */
-    public static boolean isCaveModeEnabled(Player player) {
-        if (player == null || !isAvailable()) return false;
+    public static int[] cavePalette() {
+        if (!isAvailable()) return null;
+        ClassLoader loader = resolvedLoader;
+        if (loader == null) return null;
+        if (loader == paletteLoader) return palette;
+        int[] colours = null;
         try {
-            resolve(resolvedLoader);
-            return Boolean.TRUE.equals(enabled.invoke(null, player));
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
-            return false;
-        }
-    }
-
-    /** Capture cave mode on the world thread before handing an image supplier to the render pool. */
-    public static CaveView caveView(Player player, World world) {
-        if (player == null || world == null || !isAvailable()) return null;
-        try {
-            ClassLoader current = resolvedLoader;
-            if (current == null) return null;
-            resolve(current);
-            if (caveBuilderBroken) return null; // Incompatible builder: show surface terrain instead.
-            if (!Boolean.TRUE.equals(enabled.invoke(null, player))) return null;
-            Object manager = managerInstance.invoke(null);
-            if (!Boolean.TRUE.equals(underground.invoke(manager, player))) return null;
-            Object currentState = state.invoke(manager, player);
-            if (currentState == null) return null;
-            int y = (Integer) renderY.invoke(currentState);
-            int range = (Integer) verticalRange.invoke(currentState);
-            if (range <= 0) return null;
-            // BetterMap's builder takes an image width and height after the chunk index.
-            // Its world map overlay uses floor(32 * imageScale) for both dimensions.
-            int pixels = Math.max(1, (int)Math.floor(32.0F * world.getWorldMapManager()
-                    .getWorldMapSettings().getImageScale()));
-            return new CaveView(world, y, range, pixels);
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
-            return null;
-        }
-    }
-
-    private static void resolve(ClassLoader current) throws ReflectiveOperationException {
-        // Lock-free fast path for the usual case (already resolved for this loader); caveLoader is
-        // written last below, so seeing it means every method handle is already published.
-        if (current == caveLoader && build != null) return;
-        resolveLocked(current);
-    }
-
-    private static synchronized void resolveLocked(ClassLoader current) throws ReflectiveOperationException {
-        if (current == caveLoader && build != null) return;
-        Class<?> caveManager = Class.forName("dev.ninesliced.managers.CaveModeManager", false, current);
-        Class<?> caveState = Class.forName("dev.ninesliced.managers.CaveModeManager$DynamicCaveModeState", false, current);
-        Class<?> builder = Class.forName("dev.ninesliced.providers.CaveModeImageBuilder", false, current);
-        managerInstance = caveManager.getMethod("getInstance");
-        enabled = caveManager.getMethod("isEffectivelyEnabledForPlayer", Player.class);
-        state = caveManager.getMethod("getState", Player.class);
-        underground = caveManager.getMethod("isPlayerUnderground", Player.class);
-        renderY = caveState.getMethod("getRenderYLevel");
-        verticalRange = caveState.getMethod("getVerticalRange");
-        build = builder.getMethod("build", long.class, int.class, int.class, World.class, int.class, int.class);
-        image = builder.getMethod("getImage");
-        IMAGES.clear();
-        // A new BetterMap class loader gets a fresh chance after an earlier failure latch.
-        caveBuilderBroken = false;
-        caveFailures.set(0);
-        caveRetryAtMs = 0L;
-        caveLoader = current;
-    }
-
-    public static void clearWorld(World world) {
-        if (world != null) IMAGES.removeIf(key -> key.world == world);
-    }
-
-    private static final java.util.concurrent.atomic.AtomicLong lastImagePrune = new java.util.concurrent.atomic.AtomicLong();
-
-    public static void pruneImages() {
-        long now = System.currentTimeMillis();
-        long previous = lastImagePrune.get();
-        if (now - previous >= 1000L && lastImagePrune.compareAndSet(previous, now)) {
-            IMAGES.prune(key -> !key.world.isAlive());
-        }
-    }
-
-    public static void clearImages() { IMAGES.clear(); }
-
-    public record CaveView(World world, int y, int range, int pixels) implements BiFunction<Integer, Integer, MapImage> {
-        /** Signature checks inspect ready images without starting chunk loads. */
-        public MapImage peek(Integer x, Integer z) {
-            return IMAGES.peek(new Key(world, y, range, pixels, x, z));
-        }
-
-        @Override public MapImage apply(Integer x, Integer z) {
-            if (!world.isAlive() || caveBuilderBroken) return null;
-            pruneImages();
-            Key key = new Key(world, y, range, pixels, x, z);
-            // Backing off after repeated failures: ready images only, no new builds.
-            if (caveRetryAtMs != 0L && System.currentTimeMillis() < caveRetryAtMs) return IMAGES.peek(key);
-            return IMAGES.request(key, () -> {
-                try {
-                    CompletableFuture<?> builder = (CompletableFuture<?>) build.invoke(
-                            null, ChunkUtil.indexChunk(x, z), pixels, pixels, world, y, range);
-                    // The builder retains WorldChunk and sections. Store only its
-                    // finished MapImage, releasing those references on completion.
-                    return builder.<MapImage>thenApply(result -> {
-                        if (result == null) return null;
-                        try { return (MapImage) image.invoke(result); }
-                        catch (ReflectiveOperationException e) { throw new java.util.concurrent.CompletionException(e); }
-                    }).whenComplete((result, failure) -> {
-                        // Feed the back-off latch; a null image (nothing to draw) is not a failure.
-                        if (failure != null) caveBuildFailed(failure); else caveBuildSucceeded();
-                    });
-                } catch (ReflectiveOperationException | LinkageError e) {
-                    caveBuildFailed(e); // Thrown synchronously (InvocationTargetException wraps it).
-                    throw new java.util.concurrent.CompletionException(e);
-                } catch (RuntimeException e) {
-                    caveBuildFailed(e);
-                    throw e;
-                }
-            });
-        }
-    }
-
-    private record Key(World world, int y, int range, int pixels, int x, int z) {}
-
-    /** Shared admission limits; completed values retain images, never rendering builders. */
-    public static final class BoundedImageRequests<K, V> {
-        private final LinkedHashMap<K, Entry<V>> entries = new LinkedHashMap<>();
-        private final LongSupplier clock;
-        private final int baseCapacity, maxCapacity, maxPending, startsPerWindow;
-        private final long ttlMs, windowMs;
-        private int capacity, pending, starts; // capacity: current cap, baseCapacity..maxCapacity.
-        private long windowStart;
-
-        /**
-         * A cap that follows demand: it doubles (up to {@code maxCapacity}) when a new image would
-         * have to evict one that is still fresh, and shrinks back towards {@code capacity} in
-         * {@link #prune} once fewer than half the entries are live.
-         */
-        public BoundedImageRequests(int capacity, int maxCapacity, int maxPending, int startsPerWindow,
-                                    long windowMs, long ttlMs, LongSupplier clock) {
-            this.baseCapacity=capacity; this.maxCapacity=Math.max(capacity, maxCapacity); this.capacity=capacity;
-            this.maxPending=maxPending; this.startsPerWindow=startsPerWindow;
-            this.windowMs=windowMs; this.ttlMs=ttlMs; this.clock=clock;
-        }
-
-        /** Current cap (for tests and stats). */
-        public synchronized int capacity() { return capacity; }
-
-        public synchronized V peek(K key) {
-            Entry<V> entry=entries.get(key);
-            if(entry==null || !entry.future.isDone()) return null;
-            if(entry.future.isCompletedExceptionally() || entry.future.isCancelled()
-                    || clock.getAsLong()-entry.completedAt >= ttlMs) {
-                entries.remove(key); return null;
+            Class<?> builder = Class.forName("dev.ninesliced.providers.CaveModeImageBuilder", true, loader);
+            colours = new int[PALETTE_FIELDS.length];
+            for (int i = 0; i < PALETTE_FIELDS.length; i++) {
+                java.lang.reflect.Field field = builder.getDeclaredField(PALETTE_FIELDS[i]);
+                field.setAccessible(true);
+                int rgba = field.getInt(null);
+                // Stored as RGBA (red in the top byte): converted to opaque ARGB.
+                colours[i] = 0xFF000000 | (rgba >>> 8);
             }
-            return entry.future.getNow(null);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            colours = null; // Older or newer BetterMap: Hytale's colours are used instead.
         }
-
-        /**
-         * Starts (or returns) the image for {@code key}. A slot is reserved under the lock, but the
-         * builder ({@code start}, BetterMap code that touches the chunk store) runs outside it, so
-         * other render threads and the signature probe never wait behind a BetterMap build.
-         */
-        public V request(K key, Supplier<CompletableFuture<V>> start) {
-            Entry<V> placeholder;
-            synchronized (this) {
-                V cached=peek(key);
-                if(cached!=null || entries.containsKey(key)) return cached;
-                long now=clock.getAsLong();
-                if(now-windowStart>=windowMs) { windowStart=now; starts=0; }
-                if(pending>=maxPending || starts>=startsPerWindow) return null;
-                if(entries.size()>=capacity) {
-                    var iterator=entries.entrySet().iterator();
-                    boolean removed=false;
-                    while(iterator.hasNext()) {
-                        Entry<V> oldest=iterator.next().getValue();
-                        if(!oldest.future.isDone()) continue;
-                        if(capacity<maxCapacity && now-oldest.completedAt<ttlMs) {
-                            // The oldest image is still fresh: demand exceeds the cap, so grow it
-                            // instead of evicting an image some buffer is still showing.
-                            capacity=Math.min(maxCapacity, capacity*2);
-                        } else iterator.remove();
-                        removed=true; break;
-                    }
-                    if(!removed) return null;
-                }
-                ++starts; ++pending;
-                // Reserve the key: concurrent requests see it as pending and do not start a second build.
-                placeholder=new Entry<>(new CompletableFuture<>());
-                entries.put(key,placeholder);
-            }
-            CompletableFuture<V> future;
-            try { future=start.get(); if(future==null) throw new IllegalStateException("Missing image future"); }
-            catch(RuntimeException e) {
-                synchronized (this) { --pending; entries.remove(key,placeholder); } // Identity: never a newer entry.
-                return null;
-            }
-            // A build that never completes (e.g. a chunk load abandoned at world shutdown) would
-            // hold its pending slot forever; time out a copy so BetterMap's own future is untouched.
-            future.copy().orTimeout(30, java.util.concurrent.TimeUnit.SECONDS).whenComplete((value,error)-> {
-                synchronized(this) {
-                    --pending;
-                    placeholder.completedAt=clock.getAsLong();
-                    // Identity remove: a clear()/removeIf racing this build must not drop a newer entry.
-                    if(error!=null || value==null) entries.remove(key,placeholder);
-                }
-                // Completed outside the lock; peek reads the placeholder's result.
-                if(error!=null) placeholder.future.completeExceptionally(error); else placeholder.future.complete(value);
-            });
-            synchronized (this) { return peek(key); }
-        }
-
-        public synchronized void prune(Predicate<K> dead) {
-            long now=clock.getAsLong();
-            entries.entrySet().removeIf(e->dead.test(e.getKey())
-                    || (e.getValue().future.isDone() && now-e.getValue().completedAt>=ttlMs));
-            // Demand fell: shrink by a quarter per prune, never below twice the live entries
-            // (so shrinking itself never evicts) or the base cap.
-            int target=Math.max(baseCapacity, entries.size()*2);
-            if(capacity>target) capacity=Math.max(target, capacity-capacity/4);
-        }
-        public synchronized void removeIf(Predicate<K> predicate) { entries.keySet().removeIf(predicate); }
-        public synchronized void clear() { entries.clear(); }
-        private static final class Entry<V> {
-            final CompletableFuture<V> future;
-            long completedAt;
-            Entry(CompletableFuture<V> future) {this.future=future;}
-        }
+        palette = colours;
+        paletteLoader = loader;
+        return colours;
     }
 }

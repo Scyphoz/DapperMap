@@ -99,7 +99,6 @@ public final class DapperMapSettingsPage
     private DynamicMinimapSetting draftSettings;
     /** Player reset-to-defaults must remove the override only when Apply is pressed. */
     private boolean draftResetsPlayerOverride = false;
-    private boolean betterMapCaveAvailable = false;
     /** Admin page only: unsaved server limits, indexed by DapperMapConfig.Limit ordinal; saved on Apply. */
     private int[] draftLimits;
     /** Admin page only: unsaved terrain colour reduction (0 = off, -1 = not loaded); saved on Apply. */
@@ -158,8 +157,6 @@ public final class DapperMapSettingsPage
         if (this.adminMode && this.draftTerrainColours < 0) this.draftTerrainColours = this.config.getTerrainColours();
         if (this.previewSnapshot == null) this.previewSnapshot = this.sessions.startLivePreview(this.playerRef.getUuid(), this.previewWorld, this.previewListener);
         DynamicMinimapSetting settings = this.draftSettings;
-        this.betterMapCaveAvailable = BetterMapIntegration.isCaveModeEnabled(
-                store.getComponent(ref, Player.getComponentType()));
 
         builder.append("Pages/DapperMapSettings.ui");
         this.lastPreviewTexts = ""; // A fresh page has an empty #PreviewText.
@@ -1265,8 +1262,7 @@ public final class DapperMapSettingsPage
         Row row = row(id);
         if (row == null) return false;
         for (DynamicMinimapSetting.Field field : row.requires) if (field.get(settings) == 0) return true;
-        return (id.startsWith("bettermap") && !BetterMapIntegration.isAvailable())
-                || ("bettermap_caves".equals(id) && !this.betterMapCaveAvailable);
+        return id.startsWith("bettermap") && !BetterMapIntegration.isAvailable();
     }
 
     private boolean isControlDisabled(String id, DynamicMinimapSetting settings) {
@@ -1319,6 +1315,8 @@ public final class DapperMapSettingsPage
             case SPEED -> this.displaySpeed(value);
             case RESOLUTION -> this.lang.format("unit.px", value + limit.unit, "value", value);
             case ZOOM -> this.lang.format("unit.blocks", value + limit.unit, "value", value);
+            case CAVES -> value == 1 ? this.lang.get("limit.caves.allowed", "Allowed")
+                    : this.lang.get("limit.caves.off_all", "Off for everyone");
             default -> Integer.toString(value); // Creature counts have no unit.
         };
     }
@@ -1348,6 +1346,7 @@ public final class DapperMapSettingsPage
             case RESOLUTION -> { values = resolutionChoices(); values.add(current); }
             case ZOOM -> { for (int value = limit.min; value <= limit.max; value += 16) values.add(value); values.add(current); }
             case CREATURES -> { for (int value : DynamicMinimapSetting.CREATURE_LIMITS) values.add(value); }
+            case CAVES -> { values.add(0); values.add(1); }
         }
         for (int value : values)
             entries.add(entry(value == limit.noLimit
@@ -1750,6 +1749,8 @@ public final class DapperMapSettingsPage
         row("rotation", "Map Rotation", Kind.SWITCH, DynamicMinimapSetting.Field.ROTATION_MODE,
                 choices("rotation", off("North Up", "0", "NORTH UP"), on("Player Facing", "1", "PLAYER FACING")),
                 "Keep north at the top, or turn the map with the direction you face.");
+        row("cave_map", "Cave Map", Kind.SWITCH, DynamicMinimapSetting.Field.CAVE_MAP, ON_OFF,
+                "Show the caves around you while underground, instead of the surface map.");
         // Compass ring around the map (part of the map, not the Info Panel).
         header("section_compass", "COMPASS RING");
         row("compass_letters", "Compass Letters", Kind.SWITCH, DynamicMinimapSetting.Field.SHOW_COMPASS_LETTERS, ON_OFF,
@@ -1775,6 +1776,8 @@ public final class DapperMapSettingsPage
         row("limit_resolution", "Max Texture Resolution", Kind.DROPDOWN, null, null, "Highest texture resolution any player's minimap renders at.");
         row("limit_zoom", "Max Zoom Radius", Kind.DROPDOWN, null, null, "Largest zoom radius any player's minimap can show.");
         row("limit_creatures", "Max Creature Markers", Kind.DROPDOWN, null, null, "Most creature markers any player's minimap shows.");
+        row("limit_caves", "Cave Map", Kind.DROPDOWN, null, null,
+                "Allow players' Cave Map setting, or switch the cave view off for everyone.");
         header("section_terrain_images", "TERRAIN IMAGES");
         row(TERRAIN_COLOURS_ROW, "Terrain Colour Reduction", Kind.DROPDOWN, null, null,
                 "Fewer colours make smaller terrain images (less data sent to players) but can shift map colours. Off sends exact colours.");
@@ -1860,12 +1863,10 @@ public final class DapperMapSettingsPage
                 "Show Hytale personal, shared, POI, spawn and respawn world-map markers.");
         header("section_5", "BETTERMAP");
         row("bettermap", "BetterMap", Kind.SWITCH, DynamicMinimapSetting.Field.BETTERMAP_ENABLED, ON_OFF,
-                "Use BetterMap's waypoints and cave maps on your minimap.");
+                "Use BetterMap's waypoints, and its cave colours for Cave Map, on your minimap.");
         row("bettermap_markers", "BetterMap Markers", Kind.SWITCH, DynamicMinimapSetting.Field.BETTERMAP_MARKERS, ON_OFF,
                 "Show waypoints with BetterMap icons. When off, they appear with Hytale map markers.",
                 DynamicMinimapSetting.Field.BETTERMAP_ENABLED);
-        row("bettermap_caves", "BetterMap Cave Mode", Kind.SWITCH, DynamicMinimapSetting.Field.BETTERMAP_CAVES, ON_OFF,
-                "Show BetterMap's cave terrain while underground.", DynamicMinimapSetting.Field.BETTERMAP_ENABLED);
         addingTab = null;
         ROWS = ROW_LIST.toArray(new Row[0]);
         java.util.Set<String> dropdowns = new java.util.HashSet<>();

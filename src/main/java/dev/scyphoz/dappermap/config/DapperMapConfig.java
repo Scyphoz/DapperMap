@@ -51,7 +51,10 @@ public class DapperMapConfig {
         ZOOM("MaxZoomRadius", "zoom", "zoom", "zoom", "zoom", "max zoom", " blocks",
                 ZOOM_MIN, ZOOM_MAX, ZOOM_MAX, false, s -> s.zoomBlocks, (s, v) -> s.zoomBlocks = v),
         CREATURES("MaxCreatureLimit", "creatures", "creature-limit", "creature_limit", "creature limit", "max creature limit", "",
-                16, 64, 64, false, s -> s.creatureMarkerLimit, (s, v) -> s.creatureMarkerLimit = v);
+                16, 64, 64, false, s -> s.creatureMarkerLimit, (s, v) -> s.creatureMarkerLimit = v),
+        // Cave Map: 1 allows each player's own Cave Map setting (no limit), 0 switches it off for everyone.
+        CAVES("CaveMapAllowed", "caves", "cave-map", "cave_map", "cave map", "cave map", "",
+                0, 1, 1, false, s -> s.caveMap ? 1 : 0, (s, v) -> s.caveMap = v != 0);
 
         /** Key in dappermap_minimap.json. */
         public final String configKey;
@@ -105,6 +108,7 @@ public class DapperMapConfig {
 
         /** "fast", "512 px", "128 blocks" or "32". */
         public String text(int value) {
+            if (this == CAVES) return this.clamp(value) == 1 ? "allowed" : "off";
             return this == SPEED ? SPEED_NAMES[this.clamp(value)] : value + this.unit;
         }
 
@@ -114,6 +118,7 @@ public class DapperMapConfig {
                 case SPEED -> lang.get("choice.speed." + this.clamp(value), SPEED_LABELS[this.clamp(value)]);
                 case RESOLUTION -> lang.format("unit.px", value + this.unit, "value", value);
                 case ZOOM -> lang.format("unit.blocks", value + this.unit, "value", value);
+                case CAVES -> this.clamp(value) == 1 ? lang.get("limit.caves.allowed", "allowed") : lang.get("limit.caves.off", "off");
                 default -> Integer.toString(value);
             };
         }
@@ -121,6 +126,8 @@ public class DapperMapConfig {
         /** Parses a command value ("fast", "512"); -1 when it isn't one this limit accepts. */
         public int parse(String value) {
             if (this == SPEED) return DapperMapUtil.indexOf(SPEED_NAMES, value);
+            // Cave Map: on/allowed lets players choose, off switches it off ("none" also allows it).
+            if (this == CAVES) return value.equals("on") || value.equals("allowed") ? 1 : value.equals("off") ? 0 : -1;
             try {
                 int parsed = Integer.parseInt(value);
                 boolean valid = parsed >= this.min && parsed <= this.max
@@ -158,7 +165,7 @@ public class DapperMapConfig {
     }
 
     // Admin limits, indexed by Limit ordinal. Defaults are the widest values, i.e. no limit.
-    private final int[] limits = {SPEED_FASTEST, RESOLUTION_MAX, ZOOM_MAX, 64};
+    private final int[] limits = {SPEED_FASTEST, RESOLUTION_MAX, ZOOM_MAX, 64, 1};
 
     // Adaptive load shedding (off by default).
     private boolean loadShedding = false;
@@ -363,6 +370,13 @@ public class DapperMapConfig {
                         new KeyedCodec<>(Limit.CREATURES.configKey, Codec.INTEGER),
                         (config, value, extraInfo) -> config.limits[Limit.CREATURES.ordinal()] = value,
                         (config, extraInfo) -> config.limit(Limit.CREATURES)
+                )
+                .add()
+                // Cave Map server limit: true lets each player choose (the default), false turns it off for everyone.
+                .append(
+                        new KeyedCodec<>(Limit.CAVES.configKey, Codec.BOOLEAN),
+                        (config, value, extraInfo) -> config.limits[Limit.CAVES.ordinal()] = Boolean.FALSE.equals(value) ? 0 : 1,
+                        (config, extraInfo) -> config.limit(Limit.CAVES) == 1
                 )
                 .add()
                 .append(

@@ -16,14 +16,12 @@ import dev.scyphoz.dappermap.dynamic.DynamicCreatureIcons;
 import dev.scyphoz.dappermap.dynamic.DynamicEntityScanner;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapRenderer;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapSession;
-import dev.scyphoz.dappermap.integration.BetterMapIntegration;
 import dev.scyphoz.dappermap.integration.NativeWorldMapIntegration;
 import dev.scyphoz.dappermap.permissions.DapperMapPermissions;
 import dev.scyphoz.dappermap.service.DapperMapServerLoad;
 import dev.scyphoz.dappermap.service.DapperMapSessionManager;
 import dev.scyphoz.dappermap.util.DapperMapUtil;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 import javax.annotation.Nonnull;
@@ -35,7 +33,6 @@ import javax.annotation.Nonnull;
 public class DapperMap extends JavaPlugin {
     private static Config<DapperMapConfig> config = null;
     private final DapperMapSessionManager sessions;
-    private ScheduledFuture<?> imageCleanup;
 
     public DapperMap(@Nonnull JavaPluginInit init) {
         super(init);
@@ -51,9 +48,6 @@ public class DapperMap extends JavaPlugin {
         DapperMapUtil.setPngCompression(config.get().getPngCompressionLevel());
         // Colour limit for full-colour terrain images (0 = full colour).
         DynamicMinimapRenderer.setTerrainColours(config.get().getTerrainColours());
-        // Runs on DapperMap's own heartbeat thread, not the server's shared scheduler.
-        this.imageCleanup = DynamicMinimapSession.heartbeat().scheduleAtFixedRate(
-                BetterMapIntegration::pruneImages, 5L, 5L, TimeUnit.SECONDS);
         this.sessions.setDataDirectory(this.getDataDirectory());
         // Creature face icons saved between restarts (render pool I/O only; size-capped).
         DynamicCreatureIcons.configureDiskCache(
@@ -65,8 +59,8 @@ public class DapperMap extends JavaPlugin {
         DapperMapServerLoad.start(this.sessions);
         this.getCommandRegistry().registerCommand(new DapperMapCommand("dappermap", "dappermap.command.desc", this.sessions) /* Key: translated by each player's game. */);
         this.getEventRegistry().registerGlobal(RemoveWorldEvent.class, event -> {
-            BetterMapIntegration.clearWorld(event.getWorld());
             NativeWorldMapIntegration.clearWorld(event.getWorld());
+            dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer.clearWorld(event.getWorld()); // Cave Map images.
         });
         // Starts or restores a player's minimap once Hytale reports the player is ready
         // (fires on every world join, and after Universe.resetPlayer).
@@ -116,7 +110,6 @@ public class DapperMap extends JavaPlugin {
 
     @Override
     protected void shutdown() {
-        if (this.imageCleanup != null) this.imageCleanup.cancel(false);
         DapperMapServerLoad.stop();
         // Plugin unloaded or reloaded while the server keeps running: take the frozen minimap off
         // players' screens. On server shutdown the clients disconnect anyway, so nothing is sent.
@@ -124,7 +117,7 @@ public class DapperMap extends JavaPlugin {
         try { serverStopping = com.hypixel.hytale.server.core.HytaleServer.get().isShuttingDown(); }
         catch (RuntimeException failure) { serverStopping = true; }
         this.sessions.stopAll(!serverStopping);
-        BetterMapIntegration.clearImages();
+        dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer.clear(); // Cave Map images and colours.
         // Stops the thread that runs blocking world-map providers (spawn) off the world thread.
         NativeWorldMapIntegration.shutdown();
         DynamicMinimapSession.shutdownRendering();

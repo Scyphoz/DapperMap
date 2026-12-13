@@ -69,6 +69,7 @@ public final class SettingPermissions {
         node("display.scale", "interface_scale", Field.INTERFACE_SCALE);
         node("display.shape", "shape", Field.SHAPE);
         node("display.rotation", "rotation", Field.ROTATION_MODE);
+        node("display.cave-map", "cave_map", Field.CAVE_MAP);
         node("display.compass-letters", "compass_letters", Field.SHOW_COMPASS_LETTERS);
         node("display.compass-dashes", "compass_dashes", Field.SHOW_COMPASS_DASHES);
         node("display.cardinal-dashes", "cardinal_dashes", Field.SHOW_CARDINAL_DASHES);
@@ -113,7 +114,6 @@ public final class SettingPermissions {
         node("integration.worldmap", "worldmap", Field.SHOW_WORLD_MAP_MARKERS);
         node("integration.bettermap", "bettermap", Field.BETTERMAP_ENABLED);
         node("integration.bettermap-markers", "bettermap_markers", Field.BETTERMAP_MARKERS);
-        node("integration.bettermap-caves", "bettermap_caves", Field.BETTERMAP_CAVES);
         // Position tab (one setting: both axes).
         node(POSITION, "move_minimap", Field.HUD_POSITION_X, Field.HUD_POSITION_Y);
         // Colours tab: one node per colour, copying only that colour.

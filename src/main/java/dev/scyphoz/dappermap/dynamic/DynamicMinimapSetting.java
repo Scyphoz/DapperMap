@@ -64,6 +64,12 @@ public final class DynamicMinimapSetting {
     public volatile DynamicMinimapColours colours = DynamicMinimapColours.defaults();
     public volatile boolean enabled = true;
     public int rotationMode = 0;
+    /**
+     * Cave Map: while underground, the minimap shows DapperMap's own cave view (see
+     * DynamicCaveRenderer) instead of surface terrain. Off by default; an admin can switch it off
+     * for everyone with the Cave Map server limit (the player's own choice is kept).
+     */
+    public boolean caveMap = false;
     public int zoomBlocks = 96;
     /** Logical Hytale UI size of the minimap viewport. */
     public int sizePixels = 240; // Mod default (was 220 before 3.2.1); sparse settings files follow it unless changed.
@@ -144,7 +150,6 @@ public final class DynamicMinimapSetting {
     /** Master switch for DapperMap's BetterMap waypoint and cave integrations. */
     public boolean betterMapEnabled = true;
     public boolean betterMapMarkersEnabled = true;
-    public boolean betterMapCaveModeEnabled = true;
     // Font Size (percent of the standard size): Info Panel title, headings and values, and the
     // compass letters (their ring badges grow with them).
     public int fontTitle = 100;
@@ -170,6 +175,7 @@ public final class DynamicMinimapSetting {
     public enum Field {
         ENABLED("enabled", true, s -> s.enabled ? 1 : 0, (s, v) -> s.enabled = v != 0),
         ROTATION_MODE("rotationMode", false, s -> s.rotationMode, (s, v) -> s.rotationMode = v),
+        CAVE_MAP("caveMap", true, s -> s.caveMap ? 1 : 0, (s, v) -> s.caveMap = v != 0),
         ZOOM_BLOCKS("zoomBlocks", false, s -> s.zoomBlocks, (s, v) -> s.zoomBlocks = v),
         SIZE_PIXELS("sizePixels", false, s -> s.sizePixels, (s, v) -> s.sizePixels = v),
         TEXTURE_RESOLUTION("textureResolution", false, s -> s.textureResolution, (s, v) -> s.textureResolution = v),
@@ -207,7 +213,6 @@ public final class DynamicMinimapSetting {
         SHOW_CARDINAL_DASHES("showCardinalDashes", true, s -> s.showCardinalDashes ? 1 : 0, (s, v) -> s.showCardinalDashes = v != 0),
         BETTERMAP_ENABLED("betterMapEnabled", true, s -> s.betterMapEnabled ? 1 : 0, (s, v) -> s.betterMapEnabled = v != 0),
         BETTERMAP_MARKERS("betterMapMarkersEnabled", true, s -> s.betterMapMarkersEnabled ? 1 : 0, (s, v) -> s.betterMapMarkersEnabled = v != 0),
-        BETTERMAP_CAVES("betterMapCaveModeEnabled", true, s -> s.betterMapCaveModeEnabled ? 1 : 0, (s, v) -> s.betterMapCaveModeEnabled = v != 0),
         FONT_TITLE("fontTitle", false, s -> s.fontTitle, (s, v) -> s.fontTitle = v),
         FONT_HEADINGS("fontHeadings", false, s -> s.fontHeadings, (s, v) -> s.fontHeadings = v),
         FONT_VALUES("fontValues", false, s -> s.fontValues, (s, v) -> s.fontValues = v),

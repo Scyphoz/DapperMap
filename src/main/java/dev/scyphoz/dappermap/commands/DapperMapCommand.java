@@ -142,6 +142,8 @@ public class DapperMapCommand extends AbstractPlayerCommand {
         named("display", "shape", "circle|square", SHAPE_NAMES, "Map Shape", "shape", (s, i) -> s.shape = i);
         named("display", "rotation", "north|player", ROTATION_NAMES, "Map Rotation: North Up or Player Facing", "rotation",
                 (s, i) -> s.rotationMode = i);
+        // DapperMap's own cave view while underground (the Cave Map server limit can switch it off).
+        toggle("display", "cave-map", "Cave Map (cave view while underground)", (s, on) -> s.caveMap = on);
         toggle("display", "compass-letters", "Compass Letters (N, E, S, W)", (s, on) -> s.showCompassLetters = on);
         toggle("display", "compass-dashes", "Compass Dashes (small dashes around the map edge)", (s, on) -> s.showCompassDashes = on);
         toggle("display", "cardinal-dashes", "Cardinal Dashes (large N, E, S, W dashes)", (s, on) -> s.showCardinalDashes = on);
@@ -241,16 +243,6 @@ public class DapperMapCommand extends AbstractPlayerCommand {
                 return new Result(false, l.get("reply.bettermap.markers", "BetterMap markers unchanged: turn the BetterMap integration on first."));
             s.betterMapMarkersEnabled = on;
             return done(toggled(l, "integration", "bettermap-markers", "BetterMap Markers", on));
-        });
-        add("integration", "bettermap-caves", Arg.WORD, "on|off", "BetterMap Cave Mode (BetterMap cave mode must be active)", (s, v, e, p, l) -> {
-            Boolean on = parseOnOff(v);
-            if (on == null) return null;
-            if (!s.betterMapEnabled || !BetterMapIntegration.isAvailable())
-                return new Result(false, l.get("reply.bettermap.caves", "BetterMap caves unchanged: turn the BetterMap integration on first."));
-            if (!BetterMapIntegration.isCaveModeEnabled(p))
-                return new Result(false, l.get("reply.bettermap.cave_mode", "BetterMap caves unchanged: turn on BetterMap cave mode first."));
-            s.betterMapCaveModeEnabled = on;
-            return done(toggled(l, "integration", "bettermap-caves", "BetterMap Cave Mode", on));
         });
         // Position (its own tab, a root command)
         add("", "position", Arg.TWO_NUMBERS, "<x 0..100> <y 0..100>", "Place the minimap on screen", (s, v, e, p, l) -> {
@@ -484,7 +476,7 @@ public class DapperMapCommand extends AbstractPlayerCommand {
                     showHelp(context, "/dappermap admin ", node -> true, l);
                     context.sendMessage(Message.raw(l.get("reply.admin.help", "Admin defaults take the same settings and values as the player commands.")));
                     context.sendMessage(Message.raw(l.format("reply.admin.server", "Server: {usage}", "usage",
-                            "/dappermap admin limit [speed|resolution|zoom|creatures <value|none> | colours <off|32..256>] | /dappermap admin stats | /dappermap admin load-shedding on|off")));
+                            "/dappermap admin limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256>] | /dappermap admin stats | /dappermap admin load-shedding on|off")));
                 }
                 case "status" -> {
                     for (String line : status(this.sessions.getAdminDefaults(config)))
@@ -672,6 +664,7 @@ public class DapperMapCommand extends AbstractPlayerCommand {
                 "display: zoom " + s.zoomBlocks + ", size " + s.sizePixels + ", scale " + s.interfaceScalePercent
                         + ", shape " + DapperMapUtil.nameAt(SHAPE_NAMES, s.shape)
                         + ", rotation " + DapperMapUtil.nameAt(ROTATION_NAMES, s.rotationMode)
+                        + ", cave-map " + onOff(s.caveMap)
                         + ", compass-letters " + onOff(s.showCompassLetters) + ", compass-dashes " + onOff(s.showCompassDashes)
                         + ", cardinal-dashes " + onOff(s.showCardinalDashes)
                         + ", speed " + s.updateSpeedName() + ", resolution " + s.textureResolution
@@ -696,8 +689,7 @@ public class DapperMapCommand extends AbstractPlayerCommand {
                         + ", local-timezone " + DapperMapUtil.LocalTimeZones.at(s.localTimeZone).slug()
                         + ", local-time-format " + (s.localClock24Hour ? "24" : "12"),
                 "integration: worldmap " + onOff(s.showWorldMapMarkers) + ", bettermap " + onOff(s.betterMapEnabled)
-                        + ", bettermap-markers " + onOff(s.betterMapMarkersEnabled)
-                        + ", bettermap-caves " + onOff(s.betterMapCaveModeEnabled));
+                        + ", bettermap-markers " + onOff(s.betterMapMarkersEnabled));
     }
 
     /** " (server limit applies: ...)" when an admin limit holds this player below their own choice. */
@@ -714,7 +706,7 @@ public class DapperMapCommand extends AbstractPlayerCommand {
         DapperMapConfig config = DapperMap.config();
         String usage = usage(l, "/dappermap admin limit speed very-fast|fast|normal|slow|none"
                 + " | resolution <256..1024>|none | zoom <16..256>|none | creatures 16|32|64|none"
-                + " | colours off|" + terrainColourValues());
+                + " | caves on|off | colours off|" + terrainColourValues());
         if (arguments.isBlank()) return limitsSummary(config, l) + ".";
         String[] parts = arguments.toLowerCase(java.util.Locale.ROOT).split("\\s+");
         if (parts.length != 2) return usage;

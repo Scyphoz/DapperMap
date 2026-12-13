@@ -20,7 +20,6 @@ import java.awt.image.ImageObserver;
 import java.awt.Shape;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.BiFunction;
 import java.util.function.LongPredicate;
 
 import dev.scyphoz.dappermap.service.DapperMapServerLoad;
@@ -112,8 +111,9 @@ public final class DynamicMinimapRenderer {
      * change) is drawn from its last image if seen in the last few seconds (see LAST_IMAGES).
      */
     public static Terrain renderTerrain(WorldMapManager worldMapManager, double centerX, double centerZ,
-                                        DynamicMinimapSetting settings, BiFunction<Integer, Integer, MapImage> caveImages,
+                                        DynamicMinimapSetting settings, DynamicCaveRenderer.View caveMap,
                                         boolean encodePng, LongPredicate chunkLoaded) {
+        // caveMap: DapperMap's Cave Map while underground, or null for Hytale's surface map.
         int logicalBuffer = bufferPixels(settings);
         int textureBuffer = textureBufferPixels(settings);
         double logicalPixelsPerBlock = pixelsPerBlock(settings);
@@ -131,7 +131,7 @@ public final class DynamicMinimapRenderer {
         long[] chunkHashes = null;
         // The always-true filter needs no index work at all.
         boolean gated = chunkLoaded != null && chunkLoaded != ALWAYS_LOADED;
-        if (worldMapManager != null || caveImages != null) {
+        if (worldMapManager != null || caveMap != null) {
             ChunkRange range = ChunkRange.of(centerX, centerZ, settings);
             int chunkPixels = (int)Math.ceil((double)CHUNK_SIZE * texturePixelsPerBlock);
             // Per-chunk hashes in grid order (0 = missing), the layout terrainChunkHashes returns.
@@ -156,15 +156,15 @@ public final class DynamicMinimapRenderer {
             // reuse Hytale's pending future, so repeats cost nothing. Ungated renders keep 16.
             int surfaceBudget = gated ? chunkHashes.length : 16;
             // One scratch image for chunk pixels, decoded straight into its backing array and
-            // recreated only when a chunk has another size (BetterMap cave chunks differ).
+            // recreated only when a chunk has another size.
             BufferedImage chunkImage = null;
             int[] chunkArgb = null;
             Object interpolation = null; // Current interpolation hint, set only when it changes.
             // Surface renders only: last-drawn images, covering Hytale's rebuild of changed chunks.
-            ConcurrentHashMap<Long, LastImage> lastImages = caveImages == null && worldMapManager != null
+            ConcurrentHashMap<Long, LastImage> lastImages = caveMap == null && worldMapManager != null
                     ? lastImagesFor(worldMapManager) : null;
             // Loaded chunks whose last request produced no image (0.8.0-pre.6: aborted or failed build).
-            ConcurrentHashMap<Long, Long> noImage = gated && caveImages == null && worldMapManager != null
+            ConcurrentHashMap<Long, Long> noImage = gated && caveMap == null && worldMapManager != null
                     ? noImageFor(worldMapManager) : null;
             long now = System.currentTimeMillis();
             for (int[] coordinate : chunks) {
@@ -172,39 +172,46 @@ public final class DynamicMinimapRenderer {
                 ++total;
 
                 try {
+                    if (caveMap != null) {
+                        // DapperMap Cave Map: only chunks the HUD can show (plus a margin) are drawn;
+                        // the rest stays empty and, like unloaded chunks, doesn't hold warm-up retries open.
+                        DynamicCaveRenderer.Tile tile = caveMap.draws(chunkX, chunkZ, centerX, centerZ)
+                                ? DynamicCaveRenderer.tile(caveMap, chunkX, chunkZ) : null;
+                        if (tile == null) { ++unloaded; continue; }
+                        chunkHashes[range.indexOf(chunkX, chunkZ)] = tile.hash();
+                        if (interpolation != RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR) {
+                            interpolation = RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR;
+                            graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION, interpolation);
+                        }
+                        int drawX = (int)Math.round(((double)chunkX * (double)CHUNK_SIZE - originX) * texturePixelsPerBlock);
+                        int drawZ = (int)Math.round(((double)chunkZ * (double)CHUNK_SIZE - originZ) * texturePixelsPerBlock);
+                        graphics.drawImage(tile.image(), drawX, drawZ, chunkPixels, chunkPixels, (ImageObserver)null);
+                        ++present;
+                        continue;
+                    }
                     MapImage image;
-                    if (caveImages instanceof dev.scyphoz.dappermap.integration.BetterMapIntegration.CaveView view) {
-                        image = view.peek(chunkX, chunkZ);
-                        if (image == null && requests < 16) {
+                    long index = ChunkUtil.indexChunk(chunkX, chunkZ);
+                    image = worldMapManager.getImageIfInMemory(index);
+                    if (image == null) {
+                        // World-map chunk index == ChunkStore column index (both 32 blocks,
+                        // ChunkUtil.indexChunk): no conversion. Unloaded: no request slot used.
+                        if (gated && !chunkLoaded.test(index)) ++unloaded;
+                            // Built to nothing moments ago: no new request, and (like an unloaded
+                            // chunk) it does not hold the warm-up retries open. The probe still
+                            // redraws if Hytale's own map builds it meanwhile.
+                        else if (noImage != null && noImageRecently(noImage, index, now)) ++unloaded;
+                        else if (requests < surfaceBudget) {
                             ++requests;
-                            image = view.apply(chunkX, chunkZ);
+                            image = requestImage(worldMapManager, noImage, index, now);
                         }
-                    } else if (caveImages != null) {
-                        image = caveImages.apply(chunkX, chunkZ);
+                        // Still building (e.g. dropped by a terrain refresh): draw the last image
+                        // instead of a hole. Its hash is recorded, so the probe redraws when the
+                        // rebuilt image arrives with different pixels.
+                        if (image == null) image = lastImage(lastImages, index, now);
                     } else {
-                        long index = ChunkUtil.indexChunk(chunkX, chunkZ);
-                        image = worldMapManager.getImageIfInMemory(index);
-                        if (image == null) {
-                            // World-map chunk index == ChunkStore column index (both 32 blocks,
-                            // ChunkUtil.indexChunk): no conversion. Unloaded: no request slot used.
-                            if (gated && !chunkLoaded.test(index)) ++unloaded;
-                                // Built to nothing moments ago: no new request, and (like an unloaded
-                                // chunk) it does not hold the warm-up retries open. The probe still
-                                // redraws if Hytale's own map builds it meanwhile.
-                            else if (noImage != null && noImageRecently(noImage, index, now)) ++unloaded;
-                            else if (requests < surfaceBudget) {
-                                ++requests;
-                                image = requestImage(worldMapManager, noImage, index, now);
-                            }
-                            // Still building (e.g. dropped by a terrain refresh): draw the last image
-                            // instead of a hole. Its hash is recorded, so the probe redraws when the
-                            // rebuilt image arrives with different pixels.
-                            if (image == null) image = lastImage(lastImages, index, now);
-                        } else {
-                            rememberImage(lastImages, index, image, now);
-                            // Built after all (e.g. by Hytale's own map): forget any no-image mark.
-                            if (noImage != null && !noImage.isEmpty()) noImage.remove(index);
-                        }
+                        rememberImage(lastImages, index, image, now);
+                        // Built after all (e.g. by Hytale's own map): forget any no-image mark.
+                        if (noImage != null && !noImage.isEmpty()) noImage.remove(index);
                     }
                     // Hash before drawing, so an image that fails to decode still counts as seen.
                     if (image != null) chunkHashes[range.indexOf(chunkX, chunkZ)] = presentHash(image);
@@ -217,7 +224,7 @@ public final class DynamicMinimapRenderer {
                         if (decodePixels(image, chunkArgb, chunkImage)) {
                             int drawX = (int)Math.round(((double)chunkX * (double)CHUNK_SIZE - originX) * texturePixelsPerBlock);
                             int drawZ = (int)Math.round(((double)chunkZ * (double)CHUNK_SIZE - originZ) * texturePixelsPerBlock);
-                            // Preserve detail when BetterMap supplies more samples per chunk.
+                            // Preserve detail when an image has more samples per chunk than pixels drawn.
                             Object wanted = image.width > chunkPixels || image.height > chunkPixels
                                     ? RenderingHints.VALUE_INTERPOLATION_BILINEAR
                                     : RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR;
@@ -243,86 +250,31 @@ public final class DynamicMinimapRenderer {
     /**
      * Per-chunk hashes of the images currently in memory for a buffer, in renderTerrain's grid
      * order (0 = missing; null when there is no image source). Used by the periodic probe and
-     * compared with {@link #chunksChanged}. No world-map loads are started. A BetterMap cave view
-     * quietly re-requests up to {@link #PROBE_CAVE_REFRESHES} expired chunks per probe (its images
-     * time out after 30 s): a rebuild that differs shows up as a changed hash on a later probe,
-     * so mined-out caves still refresh, while removals themselves never force a redraw.
+     * compared with {@link #chunksChanged}. No world-map loads are started. With Cave Map, each
+     * drawn chunk's cave image hash (chunks whose sections changed are rebuilt here, cheaply, so
+     * mining or building shows on the next redraw).
      */
     public static long[] terrainChunkHashes(WorldMapManager worldMapManager, double centerX, double centerZ,
-                                            DynamicMinimapSetting settings, BiFunction<Integer, Integer, MapImage> caveImages) {
-        if (worldMapManager == null && caveImages == null) return null;
+                                            DynamicMinimapSetting settings, DynamicCaveRenderer.View caveMap) {
+        if (worldMapManager == null && caveMap == null) return null;
         ChunkRange range = ChunkRange.of(centerX, centerZ, settings);
         long[] chunkHashes = new long[range.width() * range.height()];
-        dev.scyphoz.dappermap.integration.BetterMapIntegration.CaveView view =
-                caveImages instanceof dev.scyphoz.dappermap.integration.BetterMapIntegration.CaveView cave ? cave : null;
-        // Cave chunks found missing on this pass (x, z pairs); refreshed nearest-first below.
-        int[] missing = view != null ? new int[chunkHashes.length * 2] : null;
-        int missingCount = 0;
         for (int chunkZ = range.minZ(); chunkZ <= range.maxZ(); ++chunkZ) {
             for (int chunkX = range.minX(); chunkX <= range.maxX(); ++chunkX) {
                 try {
-                    MapImage image;
-                    if (view != null) {
-                        image = view.peek(chunkX, chunkZ);
-                        if (image == null) { missing[missingCount * 2] = chunkX; missing[missingCount * 2 + 1] = chunkZ; ++missingCount; }
-                    } else {
-                        image = caveImages != null ? caveImages.apply(chunkX, chunkZ)
-                                : worldMapManager.getImageIfInMemory(chunkX, chunkZ);
+                    if (caveMap != null) {
+                        if (caveMap.draws(chunkX, chunkZ, centerX, centerZ))
+                            chunkHashes[range.indexOf(chunkX, chunkZ)] = DynamicCaveRenderer.tileHash(caveMap, chunkX, chunkZ);
+                        continue;
                     }
+                    MapImage image = worldMapManager.getImageIfInMemory(chunkX, chunkZ);
                     if (image != null) chunkHashes[range.indexOf(chunkX, chunkZ)] = presentHash(image);
                 } catch (Throwable ignored) {
                     // Unreadable chunk: left as missing (0).
                 }
             }
         }
-        if (missingCount > 0) refreshCaveChunks(view, chunkHashes, range, missing, missingCount, centerX, centerZ);
         return chunkHashes;
-    }
-
-    /** Cave chunks the probe may re-request per pass (BetterMap admits 8 starts per 100 ms overall). */
-    private static final int PROBE_CAVE_REFRESHES = 4;
-    /** A cave chunk the probe re-requested is not re-requested again for this long (pending or empty builds). */
-    private static final long PROBE_CAVE_RETRY_MS = 10_000L;
-    /** Last probe re-request per (cave view, chunk); pruned when large. Shared by all players' probes. */
-    private static final java.util.concurrent.ConcurrentHashMap<Long, Long> PROBE_CAVE_TRIED = new java.util.concurrent.ConcurrentHashMap<>();
-
-    /**
-     * Re-requests up to {@link #PROBE_CAVE_REFRESHES} missing cave chunks, nearest to the player
-     * first, skipping chunks re-requested in the last {@link #PROBE_CAVE_RETRY_MS} (still building,
-     * failed or empty). Nearest-first keeps the area around the player fresh after mining.
-     */
-    private static void refreshCaveChunks(dev.scyphoz.dappermap.integration.BetterMapIntegration.CaveView view,
-                                          long[] chunkHashes, ChunkRange range, int[] missing, int count,
-                                          double centerX, double centerZ) {
-        long now = System.currentTimeMillis();
-        if (PROBE_CAVE_TRIED.size() > 8192) PROBE_CAVE_TRIED.values().removeIf(at -> now - at >= PROBE_CAVE_RETRY_MS);
-        int centerChunkX = Math.floorDiv((int)Math.floor(centerX), CHUNK_SIZE);
-        int centerChunkZ = Math.floorDiv((int)Math.floor(centerZ), CHUNK_SIZE);
-        long viewKey = (long)view.hashCode() * 0x9E3779B97F4A7C15L;
-        // Order the missing chunks by distance from the player (small list: one sort per probe).
-        Integer[] order = new Integer[count];
-        int[] distance = new int[count];
-        for (int i = 0; i < count; ++i) {
-            int dx = missing[i * 2] - centerChunkX, dz = missing[i * 2 + 1] - centerChunkZ;
-            distance[i] = dx * dx + dz * dz;
-            order[i] = i;
-        }
-        java.util.Arrays.sort(order, (a, b) -> Integer.compare(distance[a], distance[b]));
-        int refreshes = 0;
-        for (int n = 0; n < count && refreshes < PROBE_CAVE_REFRESHES; ++n) {
-            int chunkX = missing[order[n] * 2], chunkZ = missing[order[n] * 2 + 1];
-            long key = viewKey ^ ((long)chunkX << 32 | (chunkZ & 0xFFFFFFFFL));
-            Long tried = PROBE_CAVE_TRIED.get(key);
-            if (tried != null && now - tried < PROBE_CAVE_RETRY_MS) continue; // Pending, failed or empty recently.
-            PROBE_CAVE_TRIED.put(key, now);
-            ++refreshes;
-            try {
-                MapImage image = view.apply(chunkX, chunkZ);
-                if (image != null) chunkHashes[range.indexOf(chunkX, chunkZ)] = presentHash(image);
-            } catch (Throwable ignored) {
-                // Build failure: retried after the cooldown (BetterMapIntegration backs off on repeats).
-            }
-        }
     }
 
     /**

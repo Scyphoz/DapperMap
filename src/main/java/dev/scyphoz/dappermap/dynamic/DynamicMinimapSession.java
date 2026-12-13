@@ -392,7 +392,10 @@ public final class DynamicMinimapSession {
     private long[] shownChunkHashes;
     private long lastSignatureMs = 0L;
     private boolean signatureChangedPending = false;
-    private BetterMapIntegration.CaveView lastCaveView;
+    /** Cave Map view of the shown map (DynamicCaveRenderer), or null for Hytale's surface map. */
+    private DynamicCaveRenderer.View lastCaveView;
+    /** Underground state for the Cave Map setting (hysteresis between surface and cave). World thread. */
+    private final DynamicCaveRenderer.Tracker caveTracker = new DynamicCaveRenderer.Tracker();
     private long lastCaveCheckMs = 0L;
     private static final long CAVE_CHECK_MS = 500L;
     private long lastMarkerMs = 0L;
@@ -816,6 +819,7 @@ public final class DynamicMinimapSession {
         if (oldHud != null) oldHud.detach();
         this.dropShownTerrain();
         this.lastCaveView = null;
+        this.caveTracker.reset();
         this.markerOrder.clear();
         this.edgeTracker.clear();
         this.invalidateMarkerAssets();
@@ -989,12 +993,13 @@ public final class DynamicMinimapSession {
                     this.pendingMemories.clear();
                     this.creatureIconKeys.clear();
                     this.playerIconKeys.clear();
-                    // The BetterMap cave-image cache is shared by every player: leave it (it is
-                    // bounded, expires, and dead worlds are pruned) instead of flushing it here.
+                    // The Cave Map image cache is shared by every player: leave it (it is bounded,
+                    // reused by other players, and a removed world's images are dropped) instead.
                     this.worldPending.clear();
                     if (this.hud != null) this.hud.detach();
                     this.hud = null;
                     this.lastCaveView = null;
+                    this.caveTracker.reset(); // Cave Map starts on the surface in the new world.
                     this.lastCaveCheckMs = 0L; // Re-read cave mode immediately in the new world.
                     this.cachedMarkers = new ArrayList<>();
                     this.cachedWorldMapMarkers = List.of();
@@ -1073,14 +1078,17 @@ public final class DynamicMinimapSession {
             this.hud.setArrowSize(s.markerArrow);
 
             long now = System.currentTimeMillis();
-            // BetterMap cave state is read reflectively; poll it at most every
+            // Cave Map (DapperMap's own cave view while underground), checked at most every
             // CAVE_CHECK_MS rather than on every tick (up to 40 times a second).
-            BetterMapIntegration.CaveView caveView;
-            if (!this.settings.betterMapEnabled || !this.settings.betterMapCaveModeEnabled) {
+            DynamicCaveRenderer.View caveView;
+            if (!this.settings.caveMap) {
                 caveView = null;
+                this.caveTracker.reset();
             } else if (now - this.lastCaveCheckMs >= CAVE_CHECK_MS) {
                 this.lastCaveCheckMs = now;
-                caveView = BetterMapIntegration.caveView(player, world);
+                // BetterMap's cave colours when its integration is on (null if they can't be read).
+                boolean palette = this.settings.betterMapEnabled && BetterMapIntegration.cavePalette() != null;
+                caveView = this.caveTracker.update(world, x, y, z, this.settings, palette);
             } else {
                 caveView = this.lastCaveView;
             }
@@ -1199,11 +1207,16 @@ public final class DynamicMinimapSession {
 
             boolean noBuffer = Double.isNaN(this.bufferCenterX);
             double recenterFraction = this.settings.rotationMode == 1 ? 0.35D : 0.8D;
+            // Cave Map draws only the area the HUD shows plus a margin: recenter before the
+            // player gets three quarters of the way across that margin.
+            double caveRecenter = caveView != null ? caveView.marginBlocks() * 0.75D : Double.MAX_VALUE;
             boolean needsRecenter = !noBuffer
                     && (Math.abs(x - this.bufferCenterX) * pixelsPerBlock
                     > panMargin * recenterFraction
                     || Math.abs(z - this.bufferCenterZ) * pixelsPerBlock
-                    > panMargin * recenterFraction);
+                    > panMargin * recenterFraction
+                    || Math.abs(x - this.bufferCenterX) > caveRecenter
+                    || Math.abs(z - this.bufferCenterZ) > caveRecenter);
             boolean warmupRetry = !this.bufferComplete && now < this.warmupUntilMs && !noBuffer && now - this.lastTerrainMs >= 1000L;
             boolean needsTerrain = noBuffer || needsRecenter || signatureChanged || warmupRetry || caveChanged;
             // A redraw due only to changed terrain waits the longer refresh gap: Hytale 0.8 rebuilds
@@ -1451,7 +1464,7 @@ public final class DynamicMinimapSession {
     /** Probe map-image changes on the render pool so cave lookups and image hashing
      * do not hold up world ticks. Only the latest matching buffer can request a redraw. */
     private void scheduleSignatureCheck(World world, double centerX, double centerZ,
-                                        BetterMapIntegration.CaveView caveView) {
+                                        DynamicCaveRenderer.View caveView) {
         if (this.renderBusy("signature")) return; // Would be dropped anyway: skip the copy.
         DynamicMinimapSetting probeSettings = this.settings.copy();
         DynamicMinimapHud probeHud = this.hud;
@@ -1493,7 +1506,7 @@ public final class DynamicMinimapSession {
             double centerX,
             double centerZ,
             double yaw,
-            BetterMapIntegration.CaveView caveView
+            DynamicCaveRenderer.View caveView
     ) {
         if (this.renderBusy("terrain")) return false; // Would be dropped anyway: skip the copy.
         long sequence = this.renderSequence.incrementAndGet();
