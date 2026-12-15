@@ -66,7 +66,7 @@ With **Cave Map** on (Display tab, on by default), the minimap switches to a cav
 
 - Each spot shows the walkable floor nearest your height, in Hytale's block colours: brighter where the floor is above you, darker where it is below. Rock at head height is drawn dark, and water and lava are tinted with their own colours.
 - The view follows your height in 2-block steps, so walking over uneven floors doesn't redraw the map at every block. Mining or building nearby shows on the next refresh.
-- "Underground" means at least 10 blocks below Hytale's surface height, with little daylight, under a ceiling that is mostly solid ground (at least 7 of the 10 blocks from the ceiling up are solid, opaque blocks). Trees, houses, covered rooms and basements under trees or thin roofs keep the surface map. Server owners can change the depth with `CaveMapDepth` in the config. Switching waits for two matching checks (about a second), so cave mouths don't flicker.
+- "Underground" means your head is at least 10 blocks below the ground level around you and something is above you. Ground level comes from Hytale's own height map for an area about 33 blocks across around you (its lower quarter, so tree canopies and roofs don't raise it). Basements, covered rooms and overhangs stay on the surface map, open pits and ravines count as open sky, and the reading stays steady in caverns and dungeons. Once on, the cave view stays until you are less than 6 blocks below ground level. Server owners can change the depth with `CaveMapDepth` in the config. Switching waits for two matching checks (about a second), and your underground state is followed even while Cave Map is off, so turning it on underground shows the cave view straight away.
 - Only loaded chunks are read: Cave Map never makes the server load or generate terrain.
 - When the BetterMap integration is on and BetterMap is installed, the cave view uses the same colours as BetterMap's cave map. BetterMap's own large map is unchanged.
 - Administrators can switch Cave Map off for every player with the **Cave Map** server limit (`/dappermap admin limit caves off` or the admin page). Players keep their own choice and use it again when the limit is lifted.
@@ -173,6 +173,8 @@ Each player's icon is built once per look (skin and helmet) and shared by every 
 The number of visible creature markers is selectable as **16 (default), 32 or 64**, nearest first. In Hostile Only mode the limit is filled with the nearest hostile creatures, so nearby passive animals do not hide more distant threats. Player and integration markers do not use this creature limit.
 
 The **Creature Height Filter** can hide creatures that are too far above or below the player. Its **Height Filter Range** is configurable from 4 to 256 blocks.
+
+With **Dynamic Creature Marker Size** (on by default), creatures well above or below you are drawn smaller, so a big marker means a creature on your level and a small one means it is nearby but on another level (for example in a cave below you, or on the surface while you are underground). The sizes follow the Height Filter Range R: full size within R/3 blocks of your height, 70% within 2R/3, and 40% beyond (the filter still hides creatures past R when it is on). Only the drawn size changes, so no extra images are sent.
 
 #### Critter markers
 
@@ -328,6 +330,7 @@ All DapperMap commands require a live player context because they operate on a p
 | `/dappermap markers creature-limit 16\|32\|64` | Creature Marker Limit |
 | `/dappermap markers height-filter on\|off` | Creature Height Filter |
 | `/dappermap markers height-range <4..256>` | Height Filter Range, in blocks above and below you |
+| `/dappermap markers dynamic-size on\|off` | Dynamic Creature Marker Size (smaller when far above or below you) |
 | `/dappermap markers critters all\|ground\|flying\|both` | Critter Markers: hide harmless ground critters, flying critters, or both |
 | `/dappermap markers memories on\|off` | Uncollected Memories |
 | `/dappermap markers death on\|off` | Death Markers |
@@ -547,6 +550,7 @@ All player nodes start with `dappermap.command.`.
 | `markers.creature-limit` | Creature Marker Limit |
 | `markers.height-filter` | Creature Height Filter |
 | `markers.height-range` | Height Filter Range |
+| `markers.dynamic-size` | Dynamic Creature Marker Size |
 | `markers.critters` | Critter Markers |
 | `markers.memories` | Uncollected Memories |
 | `markers.death` | Death Markers |
@@ -618,7 +622,7 @@ The main `dappermap_minimap.json` file contains the initial mod-level defaults:
 | `ShowCoordinates` | `true` | Initial coordinate-readout state |
 | `GrantPlayerSettingsByDefault` | `true` | Whether player permissions are granted through Hytale's default player group |
 | `CaveMapAllowed` | `true` | Cave Map server limit: `true` lets each player use their own Cave Map setting, `false` switches it off for everyone. Best changed with `/dappermap admin limit caves` or the admin page |
-| `CaveMapDepth` | `10` | Cave Map start depth: how many blocks a player's head must be below Hytale's surface height before the cave view starts (4 to 64). It also sets how thick the solid ceiling must be (70% of this many blocks). Raise it if covered rooms or basements in bases still switch to the cave view |
+| `CaveMapDepth` | `10` | Cave Map start depth: how many blocks a player's head must be below the ground level around them before the cave view starts (4 to 64). Raise it if basements in bases switch to the cave view, lower it to show shallow caves |
 | `TerrainColours` | `0` | Terrain Colour Reduction: `0` is off (exact colours), otherwise 32 to 256 colours. Best changed with `/dappermap admin limit colours` or the admin page |
 
 The administrator settings page provides the full set of operational defaults. These are stored independently from the bootstrap configuration.

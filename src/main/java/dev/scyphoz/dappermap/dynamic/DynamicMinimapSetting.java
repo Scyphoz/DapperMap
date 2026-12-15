@@ -97,6 +97,11 @@ public final class DynamicMinimapSetting {
     public boolean showWorldMapMarkers = true;
     public boolean limitMobHeight = true;
     public int mobVerticalRange = 16; // Blocks above/below the player; 16 hides most underground creatures.
+    /**
+     * Dynamic Creature Marker Size: creatures well above or below the player are drawn smaller
+     * (bands set by the Height Filter Range, see {@link #creatureHeightPercent}). Drawn size only.
+     */
+    public boolean dynamicCreatureSize = true;
     /** Creatures that still hold a memory for this player to collect flash slowly in the memory colour. */
     public boolean memoryHints = true;
     /** Critter Markers (CRITTERS_*): which passive critters are left off the minimap. */
@@ -192,6 +197,7 @@ public final class DynamicMinimapSetting {
         SHOW_WORLD_MAP_MARKERS("showWorldMapMarkers", true, s -> s.showWorldMapMarkers ? 1 : 0, (s, v) -> s.showWorldMapMarkers = v != 0),
         LIMIT_MOB_HEIGHT("limitMobHeight", true, s -> s.limitMobHeight ? 1 : 0, (s, v) -> s.limitMobHeight = v != 0),
         MOB_VERTICAL_RANGE("mobVerticalRange", false, s -> s.mobVerticalRange, (s, v) -> s.mobVerticalRange = v),
+        DYNAMIC_CREATURE_SIZE("dynamicCreatureSize", true, s -> s.dynamicCreatureSize ? 1 : 0, (s, v) -> s.dynamicCreatureSize = v != 0),
         MEMORY_HINTS("memoryHints", true, s -> s.memoryHints ? 1 : 0, (s, v) -> s.memoryHints = v != 0),
         CRITTER_FILTER("critterFilter", false, s -> s.critterFilter, (s, v) -> s.critterFilter = v),
         HUD_POSITION_X("hudPositionX", false, s -> s.hudPositionX, (s, v) -> s.hudPositionX = v),
@@ -297,6 +303,21 @@ public final class DynamicMinimapSetting {
     }
 
     /** A marker size scaled by a Marker Size percentage (never below 4 HUD units). */
+    /**
+     * Dynamic Creature Marker Size: the drawn size (percent) of a creature {@code heightGap} blocks
+     * above or below the player. Three bands from the Height Filter Range R (used as the scale even
+     * when the filter is off): full size within R/3, 70% within 2R/3, 40% beyond. Bands, not a
+     * smooth scale, so a marker is only resized (one HUD update) when it crosses a band.
+     */
+    public int creatureHeightPercent(double heightGap) {
+        if (!this.dynamicCreatureSize) return 100;
+        double gap = Math.abs(heightGap);
+        int range = clamp(this.mobVerticalRange, HEIGHT_RANGE_MIN, HEIGHT_RANGE_MAX);
+        double near = Math.max(3.0D, range / 3.0D);
+        if (gap <= near) return 100;
+        return gap <= Math.max(near + 1.0D, range * 2.0D / 3.0D) ? 70 : 40;
+    }
+
     public static int scaledBy(int size, int percent) {
         return percent == 100 ? size : Math.max(4, Math.round(size * percent / 100.0F));
     }

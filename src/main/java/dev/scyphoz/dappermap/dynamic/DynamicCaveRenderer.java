@@ -9,7 +9,6 @@ import com.hypixel.hytale.server.core.universe.world.World;
 import com.hypixel.hytale.server.core.universe.world.chunk.BlockChunk;
 import com.hypixel.hytale.server.core.universe.world.chunk.heightmap.HeightmapColumn;
 import com.hypixel.hytale.server.core.universe.world.chunk.section.BlockSection;
-import com.hypixel.hytale.server.core.universe.world.chunk.section.ChunkLightData;
 import com.hypixel.hytale.server.core.universe.world.chunk.section.FluidSection;
 import com.hypixel.hytale.server.core.universe.world.storage.ChunkStore;
 import dev.scyphoz.dappermap.util.DapperMapUtil;
@@ -51,9 +50,9 @@ public final class DynamicCaveRenderer {
     /** The reference height follows the player's feet only once they are this many blocks away. */
     private static final int REFERENCE_STEP = 2;
     /**
-     * Cave Map start depth: blocks the player's head must be below Hytale's surface height (its
-     * heightmap, which includes player-built roofs) before the cave view starts. Deep enough that
-     * basements and covered rooms in bases stay on the surface map. Server config CaveMapDepth.
+     * Cave Map start depth: blocks the player's head must be below the ground level around them
+     * (see undergroundReading) before the cave view starts. Deep enough that basements and covered
+     * rooms in bases stay on the surface map. Server config CaveMapDepth.
      */
     public static final int DEFAULT_CAVE_DEPTH = 10, MIN_CAVE_DEPTH = 4, MAX_CAVE_DEPTH = 64;
     private static volatile int caveDepth = DEFAULT_CAVE_DEPTH;
@@ -160,121 +159,69 @@ public final class DynamicCaveRenderer {
     // Underground detection
     // ---------------------------------------------------------------------------------
 
+    /** Ground sample grid: 5 x 5 columns, 8 blocks apart (a 33-block square centred on the player). */
+    private static final int GROUND_GRID = 5, GROUND_SPACING = 8;
+    /** At least this many sampled columns must be loaded for a reading. */
+    private static final int GROUND_MIN_SAMPLES = 13;
+
     /**
-     * 1 underground, 0 in the open, -1 unknown (chunk or heightmap not loaded). Three tests, cheapest
-     * first: the player's head is at least the start depth ({@link #setCaveDepth}, default 10) below
-     * Hytale's surface height (its heightmap); it is dark to the sky; and the blocks right above
-     * are mostly solid ground ({@link #groundAbove}). The heightmap also counts roofs, trees and
-     * leaves, so the last test is what keeps covered rooms and basements under trees on the
-     * surface map: their cover is a thin roof with air or leaves above it, not solid rock.
-     * Leaving needs a clearly open, shallow or thinly covered reading (hysteresis).
+     * 1 underground, 0 in the open, -1 unknown (too little of the area loaded). Uses only Hytale's
+     * heightmap (the highest block of each column), read for a grid of columns around the player,
+     * with no light or block scans:
+     * <ul>
+     * <li><b>Ground level</b> is the lower quarter (25th percentile) of the grid's heights. Open
+     *     ground between trees and buildings sets it, so tree canopies and roofs don't raise it,
+     *     and one hole or pillar doesn't move it.</li>
+     * <li>Underground means the player's head is at least the start depth ({@link #setCaveDepth},
+     *     default 10) below that ground level <i>and</i> something is above the player's own
+     *     column (open pits and ravines count as open sky).</li>
+     * <li>Once underground, the view stays until the head is within 4 blocks of the start depth,
+     *     so it doesn't flicker at the line.</li>
+     * </ul>
+     * The area's heights barely change as the player moves, so readings are steady in caverns,
+     * dungeons and basements alike. 25 heightmap reads (no block reads), every 500 ms at most.
      */
     static int undergroundReading(World world, int bx, int by, int bz, boolean wasUnderground) {
         if (world == null) return -1;
         try {
             ChunkStore chunks = world.getChunkStore();
-            Ref<ChunkStore> chunk = chunks.getChunkReference(ChunkUtil.indexChunk(bx >> 5, bz >> 5));
-            if (chunk == null || !chunk.isValid()) return -1;
-            Store<ChunkStore> store = chunk.getStore();
-            HeightmapColumn heightmap = store.getComponentConcurrent(chunk, HeightmapColumn.getComponentType());
-            int surface = heightmap == null ? HeightmapColumn.NO_HEIGHT : heightmap.getHeight(bx & 31, bz & 31);
-            if (surface == HeightmapColumn.NO_HEIGHT) return -1;
             int head = by + 1;
-            int depth = surface - head;
-            int enter = caveDepth;
-            // Stay underground until a few blocks shallower than the start depth (no flicker at the line).
-            int stay = Math.max(2, enter - 4);
-            if (depth < (wasUnderground ? stay : enter)) return 0; // Too shallow: no light read needed.
-            int sky = skyLight(chunks, bx, head, bz);
-            if (!wasUnderground) {
-                // Enter: dark to the sky (4 blocks deeper again when light is unknown) ...
-                if (!(sky >= 0 ? sky <= 4 : depth >= enter + 4)) return 0;
-                // ... and at least 70% solid ground in the start depth above the head.
-                return groundAbove(chunks, bx, head, surface, bz, enter, (enter * 7 + 9) / 10);
+            // The player's own column: nothing above the head means open sky.
+            int own = heightAt(chunks, bx, bz);
+            if (own == HeightmapColumn.NO_HEIGHT) return -1;
+            if (own <= head) return 0;
+            // Heights of the sample grid (the player's column included), unloaded columns skipped.
+            int[] heights = new int[GROUND_GRID * GROUND_GRID];
+            int count = 0, half = GROUND_GRID / 2;
+            for (int gz = -half; gz <= half; gz++) {
+                for (int gx = -half; gx <= half; gx++) {
+                    int height = gx == 0 && gz == 0 ? own : heightAt(chunks, bx + gx * GROUND_SPACING, bz + gz * GROUND_SPACING);
+                    if (height != HeightmapColumn.NO_HEIGHT) heights[count++] = height;
+                }
             }
-            // Stay until clearly lit by the sky, or the cover above thins to under half of the stay depth.
-            if (sky >= 0 && sky > 9) return 0;
-            int reading = groundAbove(chunks, bx, head, surface, bz, stay, (stay + 1) / 2);
-            return reading < 0 ? 1 : reading; // Unknown cover: keep the cave view.
+            if (count < GROUND_MIN_SAMPLES) return -1;
+            java.util.Arrays.sort(heights, 0, count);
+            int ground = heights[count / 4]; // Lower quarter: the ground, not canopies or roofs.
+            int depth = ground - head;
+            int enter = caveDepth;
+            // On at the start depth, off once 4 blocks shallower (no flicker at the line).
+            return depth >= (wasUnderground ? Math.max(1, enter - 4) : enter) ? 1 : 0;
         } catch (RuntimeException | LinkageError unavailable) {
             return -1;
         }
     }
 
-    /** Columns tested for ground cover: the player's and four around it, 2 blocks away. */
-    private static final int[] COVER_X = {0, 2, -2, 0, 0}, COVER_Z = {0, 0, 0, 2, -2};
-
-    /**
-     * 1 when at least 3 of the 5 test columns have {@code need} or more solid ground blocks (ones
-     * that collide and are opaque, so leaves, glass and plants don't count) in the {@code span}
-     * blocks from the ceiling up; 0 when they don't; -1 when the sections can't be read. Counting
-     * starts at the ceiling, so tall caverns count their rock roof, not the air under it. Several
-     * columns, so a ladder shaft or one thick wall beside the player doesn't decide it. At most a
-     * few hundred block reads (cached flags, one section lookup per 32 blocks), every 500 ms and
-     * only while the depth and darkness tests pass.
-     */
-    private static int groundAbove(ChunkStore chunks, int bx, int head, int surface, int bz, int span, int need) {
-        int covered = 0, unknown = 0;
-        for (int c = 0; c < COVER_X.length; c++) {
-            int solid = solidAbove(chunks, bx + COVER_X[c], head, surface, bz + COVER_Z[c], span, need);
-            if (solid < 0) unknown++;
-            else if (solid >= need) covered++;
-            if (covered >= 3) return 1;                          // Majority reached: stop early.
-            if (COVER_X.length - c - 1 + covered < 3 && unknown == 0) return 0; // Can't reach it.
-        }
-        return unknown >= 3 ? -1 : covered >= 3 ? 1 : 0;
-    }
-
-    /** Blocks above the head searched for a ceiling before a column counts as open. */
-    private static final int CEILING_SEARCH = 32;
-
-    /**
-     * Solid ground blocks (collide and opaque) in one column, in the {@code span} blocks from its
-     * ceiling (the first solid block above {@code head}, searched up to the surface height or
-     * {@link #CEILING_SEARCH} blocks) upward; counting stops once {@code need} is reached. 0 for
-     * an open column, -1 when a section isn't loaded.
-     */
-    private static int solidAbove(ChunkStore chunks, int bx, int head, int surface, int bz, int span, int need) {
-        int solid = 0;
-        int sectionY = Integer.MIN_VALUE;
-        BlockSection blocks = null;
-        int ceilingLimit = Math.min(WORLD_HEIGHT - 1, Math.min(surface, head + CEILING_SEARCH));
-        int top = ceilingLimit; // Until the ceiling is found; then ceiling + span - 1.
-        boolean ceiling = false;
-        for (int y = head + 1; y <= top && solid < need; y++) {
-            if (y >> 5 != sectionY) { // Next 32-block section: one lookup per section, not per block.
-                sectionY = y >> 5;
-                Ref<ChunkStore> section = chunks.getChunkSectionReference(bx >> 5, sectionY, bz >> 5);
-                if (section == null || !section.isValid()) return -1;
-                blocks = section.getStore().getComponentConcurrent(section, BlockSection.getComponentType());
-                if (blocks == null) return -1;
-            }
-            int flags = blockClass(blocks.get(bx & 31, y & 31, bz & 31));
-            if ((flags & HeightmapColumn.CLASS_COLLIDES) != 0 && (flags & HeightmapColumn.CLASS_OPAQUE) != 0) {
-                if (!ceiling) { // First solid block: count the span from here up.
-                    ceiling = true;
-                    top = Math.min(WORLD_HEIGHT - 1, y + span - 1);
-                }
-                solid++;
-            }
-        }
-        return solid;
+    /** Hytale's heightmap height of a block column (its highest block), or NO_HEIGHT when not loaded. */
+    private static int heightAt(ChunkStore chunks, int bx, int bz) {
+        Ref<ChunkStore> chunk = chunks.getChunkReference(ChunkUtil.indexChunk(bx >> 5, bz >> 5));
+        if (chunk == null || !chunk.isValid()) return HeightmapColumn.NO_HEIGHT;
+        HeightmapColumn heightmap = chunk.getStore().getComponentConcurrent(chunk, HeightmapColumn.getComponentType());
+        return heightmap == null ? HeightmapColumn.NO_HEIGHT : heightmap.getHeight(bx & 31, bz & 31);
     }
 
     /** Sets the Cave Map start depth (server config CaveMapDepth); takes effect on the next check. */
     public static void setCaveDepth(int blocks) {
         caveDepth = DapperMapUtil.clamp(blocks, MIN_CAVE_DEPTH, MAX_CAVE_DEPTH);
-    }
-
-    /** Sky light (0..15) at a block, or -1 when its section or light isn't available. */
-    private static int skyLight(ChunkStore chunks, int bx, int by, int bz) {
-        if (by < 0 || by >= WORLD_HEIGHT) return -1;
-        Ref<ChunkStore> section = chunks.getChunkSectionReference(bx >> 5, by >> 5, bz >> 5);
-        if (section == null || !section.isValid()) return -1;
-        BlockSection blocks = section.getStore().getComponentConcurrent(section, BlockSection.getComponentType());
-        if (blocks == null || blocks.hasNeverBeenLit()) return -1;
-        ChunkLightData light = blocks.getGlobalLight();
-        return light == null ? -1 : light.getSkyLight(bx & 31, by & 31, bz & 31) & 0x0F;
     }
 
     // ---------------------------------------------------------------------------------

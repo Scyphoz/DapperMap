@@ -107,7 +107,7 @@ public final class DynamicEntityScanner {
                     // marker slot) and need no threat check: flee-only creatures can't attack.
                     // One cached per-role lookup; a role still loading shows until it is known.
                     if (hiddenCritters != 0 && (profileOf(npc).critter() & hiddenCritters) != 0) continue;
-                    creatures.add(npcRef, npc, position.x(), position.z());
+                    creatures.add(npcRef, npc, position.x(), position.z(), position.y() - playerY);
                 } catch (RuntimeException | LinkageError ignored) { } // Skip one unreadable creature only.
             }
         }
@@ -144,10 +144,13 @@ public final class DynamicEntityScanner {
                     boolean memory = checkMemories && memories.pending(npc);
                     // Icons mode: the same threat colour edges the creature's face icon
                     // (the icon key itself is a cached map read per creature).
+                    // Dynamic Creature Marker Size: smaller the further above or below the player.
+                    int heightPercent = settings.creatureHeightPercent(candidate.heightGap());
                     markers.add(useIcons
                             ? DynamicMinimapMarker.creature(candidate.x(), candidate.z(),
-                            icons.key(candidate.ref(), npc, store), colour, iconSize, threat, memory)
-                            : DynamicMinimapMarker.creatureDot(candidate.x(), candidate.z(), colour, 7, threat, memory));
+                            icons.key(candidate.ref(), npc, store), colour, iconSize, threat, memory, heightPercent)
+                            : DynamicMinimapMarker.creatureDot(candidate.x(), candidate.z(), colour, 7, threat, memory,
+                            heightPercent));
                     shown++;
                 } catch (RuntimeException ignored) { }
             }
@@ -588,7 +591,9 @@ public final class DynamicEntityScanner {
 
     /** Retains positions/references only; expensive AI inspection follows selection. */
     static final class NearestNpcs {
-        record Candidate(Ref<EntityStore> ref, NPCComponent npc, double x, double z, double distanceSquared) { }
+        /** {@code heightGap}: blocks above (+) or below (-) the player, for Dynamic Creature Marker Size. */
+        record Candidate(Ref<EntityStore> ref, NPCComponent npc, double x, double z, double heightGap,
+                         double distanceSquared) { }
         /** Hostile-only pool: 4x the marker limit, capped so classification work stays bounded. */
         private static final int HOSTILE_POOL_FACTOR = 4, HOSTILE_POOL_MAX = 128;
         /** Markers to show (16/32/64); {@code limit} is how many nearest candidates are kept. */
@@ -611,13 +616,13 @@ public final class DynamicEntityScanner {
         boolean wouldAccept(double markerX, double markerZ) {
             return candidates.size() < limit || distance(markerX, markerZ) < candidates.peek().distanceSquared();
         }
-        void add(Ref<EntityStore> ref, NPCComponent npc, double markerX, double markerZ) {
+        void add(Ref<EntityStore> ref, NPCComponent npc, double markerX, double markerZ, double heightGap) {
             double distance = distance(markerX, markerZ);
             if (candidates.size() >= limit) {
                 if (distance >= candidates.peek().distanceSquared()) return;
                 candidates.poll();
             }
-            candidates.add(new Candidate(ref, npc, markerX, markerZ, distance));
+            candidates.add(new Candidate(ref, npc, markerX, markerZ, heightGap, distance));
         }
         List<Candidate> sorted() {
             var result = new ArrayList<>(candidates);

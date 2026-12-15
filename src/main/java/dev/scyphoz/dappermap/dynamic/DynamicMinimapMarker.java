@@ -19,6 +19,8 @@ public final class DynamicMinimapMarker {
     public final boolean creature;
     /** A creature still holding a memory for this player to collect: flashes slowly in the memory colour. */
     public final boolean memory;
+    /** Dynamic Creature Marker Size: drawn size percent from the height gap to the player (100 otherwise). */
+    public final int heightPercent;
     /**
      * Compass alert (Hytale 0.7 CompassAlertComponent) on a world-map marker: the marker's id,
      * or null when it has no alert. The alert pulses the marker for {@link #alertMs} after it
@@ -37,6 +39,12 @@ public final class DynamicMinimapMarker {
     private DynamicMinimapMarker(double x, double z, Color color, int size, Style style, String assetPath,
                                  boolean clampToEdge, boolean threat, boolean player, boolean creature,
                                  boolean memory) {
+        this(x, z, color, size, style, assetPath, clampToEdge, threat, player, creature, memory, 100);
+    }
+
+    private DynamicMinimapMarker(double x, double z, Color color, int size, Style style, String assetPath,
+                                 boolean clampToEdge, boolean threat, boolean player, boolean creature,
+                                 boolean memory, int heightPercent) {
         this.x = x;
         this.z = z;
         this.color = color;
@@ -48,6 +56,7 @@ public final class DynamicMinimapMarker {
         this.player = player;
         this.creature = creature;
         this.memory = memory;
+        this.heightPercent = heightPercent;
         this.alertId = null;
         this.alertMs = 0;
         this.alertLook = null;
@@ -66,6 +75,7 @@ public final class DynamicMinimapMarker {
         this.player = base.player;
         this.creature = base.creature;
         this.memory = base.memory;
+        this.heightPercent = base.heightPercent;
         this.alertId = alertId;
         this.alertMs = alertMs;
         this.alertLook = alertLook;
@@ -97,8 +107,8 @@ public final class DynamicMinimapMarker {
      * a creature with an uncollected memory.
      */
     public static DynamicMinimapMarker creatureDot(double x, double z, Color color, int size, boolean threat,
-                                                   boolean memory) {
-        return new DynamicMinimapMarker(x, z, color, size, Style.DOT, null, false, threat, false, true, memory);
+                                                   boolean memory, int heightPercent) {
+        return new DynamicMinimapMarker(x, z, color, size, Style.DOT, null, false, threat, false, true, memory, heightPercent);
     }
 
     /**
@@ -106,8 +116,9 @@ public final class DynamicMinimapMarker {
      * {@code color} is its threat colour, used for the icon's outer edge.
      */
     public static DynamicMinimapMarker creature(double x, double z, String iconKey, Color color, int size,
-                                                boolean threat, boolean memory) {
-        return new DynamicMinimapMarker(x, z, color, size, Style.CREATURE, iconKey, false, threat, false, true, memory);
+                                                boolean threat, boolean memory, int heightPercent) {
+        return new DynamicMinimapMarker(x, z, color, size, Style.CREATURE, iconKey, false, threat, false, true, memory,
+                heightPercent);
     }
 
     /** Another player's dot, in the player colour (or the attacking colour after a PvP hit). */
@@ -150,7 +161,7 @@ public final class DynamicMinimapMarker {
         return Double.compare(x, marker.x) == 0 && Double.compare(z, marker.z) == 0
                 && size == marker.size && style == marker.style && clampToEdge == marker.clampToEdge
                 && threat == marker.threat && player == marker.player && creature == marker.creature
-                && memory == marker.memory
+                && memory == marker.memory && heightPercent == marker.heightPercent
                 && java.util.Objects.equals(color, marker.color)
                 && java.util.Objects.equals(assetPath, marker.assetPath)
                 && alertMs == marker.alertMs && java.util.Objects.equals(alertId, marker.alertId)
@@ -168,6 +179,7 @@ public final class DynamicMinimapMarker {
         hash = 31 * hash + Boolean.hashCode(player);
         hash = 31 * hash + Boolean.hashCode(creature);
         hash = 31 * hash + Boolean.hashCode(memory);
+        hash = 31 * hash + heightPercent;
         hash = 31 * hash + java.util.Objects.hashCode(alertId);
         return 31 * hash + Boolean.hashCode(clampToEdge);
     }

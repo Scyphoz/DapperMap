@@ -177,6 +177,8 @@ public class DapperMapCommand extends AbstractPlayerCommand {
         toggle("markers", "height-filter", "Creature Height Filter", (s, on) -> s.limitMobHeight = on);
         number("markers", "height-range", HEIGHT_RANGE_MIN, HEIGHT_RANGE_MAX, "Height Filter Range (blocks above and below you)",
                 (s, n) -> s.mobVerticalRange = n, " blocks");
+        toggle("markers", "dynamic-size", "Dynamic Creature Marker Size (smaller when far above or below you)",
+                (s, on) -> s.dynamicCreatureSize = on);
         named("markers", "critters", "all|ground|flying|both", CRITTER_NAMES,
                 "Critter Markers (hide harmless ground critters, flying critters, or both)", "critters",
                 (s, i) -> s.critterFilter = i);
@@ -675,7 +677,8 @@ public class DapperMapCommand extends AbstractPlayerCommand {
                         + ", creature-style " + (s.creatureIcons ? "icons" : "dots")
                         + ", creature-filter " + (s.hostileCreaturesOnly ? "hostile" : "all")
                         + ", creature-limit " + s.creatureMarkerLimit + ", height-filter " + onOff(s.limitMobHeight)
-                        + ", height-range " + s.mobVerticalRange + ", critters " + DapperMapUtil.nameAt(CRITTER_NAMES, s.critterFilter)
+                        + ", height-range " + s.mobVerticalRange + ", dynamic-size " + onOff(s.dynamicCreatureSize)
+                        + ", critters " + DapperMapUtil.nameAt(CRITTER_NAMES, s.critterFilter)
                         + ", memories " + onOff(s.memoryHints)
                         + ", death " + onOff(s.showDeathMarker)
                         + ", size-creatures " + s.markerCreatures + ", size-players " + s.markerPlayers

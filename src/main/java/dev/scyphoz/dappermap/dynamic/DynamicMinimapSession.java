@@ -248,7 +248,7 @@ public final class DynamicMinimapSession {
     /** Critter Markers filter the cached markers were scanned with. */
     private int builtCritterFilter;
     /** Player marker style and helmet setting the cached markers were scanned with. */
-    private boolean builtPlayerIcons, builtPlayerHelmets;
+    private boolean builtPlayerIcons, builtPlayerHelmets, builtDynamicCreatureSize = true;
     private int lastMapRotationBucket = -1;
     private long terrainGeneration = 0L;
     private DynamicMinimapRenderer.RotationSource rotationSource = null;
@@ -397,6 +397,14 @@ public final class DynamicMinimapSession {
     /** Underground state for the Cave Map setting (hysteresis between surface and cave). World thread. */
     private final DynamicCaveRenderer.Tracker caveTracker = new DynamicCaveRenderer.Tracker();
     private long lastCaveCheckMs = 0L;
+    /** The tracker's latest view (kept while Cave Map is off too); shown only when Cave Map is on. */
+    private DynamicCaveRenderer.View trackedCaveView;
+    /**
+     * A Cave Map change (on, off, or a new view) still waiting to be shown: kept until a terrain
+     * frame for the current view is delivered, so a render that couldn't start (another render
+     * busy, the gap between renders) or was dropped is tried again instead of being forgotten.
+     */
+    private boolean caveRedrawPending;
     private static final long CAVE_CHECK_MS = 500L;
     private long lastMarkerMs = 0L;
     private DynamicMinimapColours renderedColours;
@@ -819,7 +827,9 @@ public final class DynamicMinimapSession {
         if (oldHud != null) oldHud.detach();
         this.dropShownTerrain();
         this.lastCaveView = null;
+        this.caveRedrawPending = false;
         this.caveTracker.reset();
+        this.trackedCaveView = null;
         this.markerOrder.clear();
         this.edgeTracker.clear();
         this.invalidateMarkerAssets();
@@ -999,7 +1009,9 @@ public final class DynamicMinimapSession {
                     if (this.hud != null) this.hud.detach();
                     this.hud = null;
                     this.lastCaveView = null;
+                    this.caveRedrawPending = false; // The new world's first render is forced anyway.
                     this.caveTracker.reset(); // Cave Map starts on the surface in the new world.
+                    this.trackedCaveView = null;
                     this.lastCaveCheckMs = 0L; // Re-read cave mode immediately in the new world.
                     this.cachedMarkers = new ArrayList<>();
                     this.cachedWorldMapMarkers = List.of();
@@ -1080,23 +1092,33 @@ public final class DynamicMinimapSession {
             long now = System.currentTimeMillis();
             // Cave Map (DapperMap's own cave view while underground), checked at most every
             // CAVE_CHECK_MS rather than on every tick (up to 40 times a second).
-            DynamicCaveRenderer.View caveView;
-            if (!this.settings.caveMap) {
-                caveView = null;
-                this.caveTracker.reset();
-            } else if (now - this.lastCaveCheckMs >= CAVE_CHECK_MS) {
+            // The underground state is tracked even while Cave Map is off (a heightmap read on the
+            // surface, a few block reads underground), so turning it on starts from where the
+            // player really is instead of from the surface, which strict entry rules may refuse.
+            if (now - this.lastCaveCheckMs >= CAVE_CHECK_MS) {
                 this.lastCaveCheckMs = now;
                 // BetterMap's cave colours when its integration is on (null if they can't be read).
                 boolean palette = this.settings.betterMapEnabled && BetterMapIntegration.cavePalette() != null;
-                caveView = this.caveTracker.update(world, x, y, z, this.settings, palette);
-            } else {
-                caveView = this.lastCaveView;
+                this.trackedCaveView = this.caveTracker.update(world, x, y, z, this.settings, palette);
             }
+            DynamicCaveRenderer.View caveView = this.settings.caveMap ? this.trackedCaveView : null;
             boolean caveChanged = !java.util.Objects.equals(caveView, this.lastCaveView);
             if (caveChanged) {
+                // Surface map <-> Cave Map (not just a new reference height or zoom inside a cave).
+                boolean sourceSwitched = (caveView == null) != (this.lastCaveView == null);
                 this.lastCaveView = caveView;
                 this.lastSignatureMs = 0L;
                 this.bufferComplete = false;
+                this.caveRedrawPending = true; // Redraw until a frame for this view is shown.
+                if (sourceSwitched) {
+                    this.lastTerrainMs = 0L; // Switch now, without waiting for the render gap.
+                    // The new image can match one shown minutes ago (Cave Map at the same spot):
+                    // send it again under a fresh slot rather than point the HUD at an old one.
+                    this.terrainPublications.forgetSent();
+                    // Player-up: stop turning the old map's image (in-flight turns are dropped too).
+                    this.rotationSource = null;
+                    this.rotationSequence.incrementAndGet();
+                }
             }
             if (this.settings.compassMarkings() != this.builtCompassMarkings) {
                 // Letters, edge dashes or cardinal dashes switched: redraw the ring once.
@@ -1126,13 +1148,15 @@ public final class DynamicMinimapSession {
                     || this.settings.memoryHints != this.builtMemoryHints
                     || this.settings.critterFilter != this.builtCritterFilter
                     || this.settings.playerIcons != this.builtPlayerIcons
-                    || this.settings.playerIconHelmets != this.builtPlayerHelmets) {
+                    || this.settings.playerIconHelmets != this.builtPlayerHelmets
+                    || this.settings.dynamicCreatureSize != this.builtDynamicCreatureSize) {
                 this.builtCreatureIcons = this.settings.creatureIcons;
                 this.builtHostileOnly = this.settings.hostileCreaturesOnly;
                 this.builtMemoryHints = this.settings.memoryHints;
                 this.builtCritterFilter = this.settings.critterFilter;
                 this.builtPlayerIcons = this.settings.playerIcons;
                 this.builtPlayerHelmets = this.settings.playerIconHelmets;
+                this.builtDynamicCreatureSize = this.settings.dynamicCreatureSize;
                 this.lastMarkerMs = 0L;
             }
 
@@ -1218,11 +1242,11 @@ public final class DynamicMinimapSession {
                     || Math.abs(x - this.bufferCenterX) > caveRecenter
                     || Math.abs(z - this.bufferCenterZ) > caveRecenter);
             boolean warmupRetry = !this.bufferComplete && now < this.warmupUntilMs && !noBuffer && now - this.lastTerrainMs >= 1000L;
-            boolean needsTerrain = noBuffer || needsRecenter || signatureChanged || warmupRetry || caveChanged;
+            boolean needsTerrain = noBuffer || needsRecenter || signatureChanged || warmupRetry || this.caveRedrawPending;
             // A redraw due only to changed terrain waits the longer refresh gap: Hytale 0.8 rebuilds
             // changed chunk images every second (building, farms, flowing water), and each redraw
             // resends the whole terrain image. The change stays pending until then.
-            boolean refreshOnly = signatureChanged && !(noBuffer || needsRecenter || warmupRetry || caveChanged);
+            boolean refreshOnly = signatureChanged && !(noBuffer || needsRecenter || warmupRetry || this.caveRedrawPending);
             long terrainGap = refreshOnly ? this.settings.terrainRefreshIntervalMs() : this.settings.terrainIntervalMs();
             if (needsTerrain && now - this.lastTerrainMs >= terrainGap) {
                 if (noBuffer || needsRecenter) {
@@ -1581,6 +1605,7 @@ public final class DynamicMinimapSession {
                 this.bufferCenterX = centerX;
                 this.bufferCenterZ = centerZ;
                 this.shownChunkHashes = renderHashes;
+                this.caveRedrawPending = false; // This frame is for the current view (checked above).
                 this.lastMapRotationBucket = rotationBucket;
                 this.displayedRotationReduced = false; // Terrain renders are always full sharpness.
                 this.showFrame(world, renderHud, path, renderSettings, centerX, centerZ, mapAngle);
@@ -1962,6 +1987,8 @@ public final class DynamicMinimapSession {
             // BetterMap markers); icon images are unchanged, only their drawn size.
             int size = DynamicMinimapSetting.scaledBy(Math.max(8, marker.style == Style.CREATURE || marker.style == Style.PLAYER
                     ? marker.size : this.settings.scaledMarkerSize(marker.size)), this.markerSizePercent(marker));
+            // Dynamic Creature Marker Size: creatures far above or below drawn smaller (6 units minimum).
+            if (marker.heightPercent != 100) size = Math.max(6, Math.round(size * marker.heightPercent / 100.0F));
             // Compass alert: during the "on" half of the pulse the marker shows its alert look and
             // grows a little about the same centre (edge clamping keeps using its normal size).
             boolean alertOn = this.pulseOn && this.alerting(marker, projectionTime);

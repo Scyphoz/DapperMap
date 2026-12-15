@@ -91,7 +91,7 @@ public final class DynamicAssetPublisher {
 
     /** {@link #deliver(PlayerRef, String, byte[])} for a shared, never-modified array (remembered hash). */
     public static boolean deliverShared(PlayerRef playerRef, String path, byte[] data) {
-        return deliverPrepared(playerRef, prepareShared(path, data), false);
+        return deliverPrepared(playerRef, prepareShared(path, data), false, false);
     }
 
     /**
@@ -99,7 +99,7 @@ public final class DynamicAssetPublisher {
      * the clip masks, which are resolved from the common UI asset set).
      */
     public static boolean deliverSharedWithRebuild(PlayerRef playerRef, String path, byte[] data) {
-        return deliverPrepared(playerRef, prepareShared(path, data), true);
+        return deliverPrepared(playerRef, prepareShared(path, data), true, false);
     }
 
     /** True when this player's current connection was already sent exactly this content at this path. */
@@ -110,7 +110,7 @@ public final class DynamicAssetPublisher {
     }
 
     public static boolean deliver(PlayerRef playerRef, PreparedAsset prepared) {
-        return deliverPrepared(playerRef, prepared, false);
+        return deliverPrepared(playerRef, prepared, false, false);
     }
 
     private DynamicAssetPublisher() {
@@ -134,7 +134,9 @@ public final class DynamicAssetPublisher {
         return total;
     }
 
-    private static boolean deliverPrepared(PlayerRef playerRef, PreparedAsset prepared, boolean rebuildCommonAssets) {
+    /** {@code resend}: send even if this path was recorded as holding the same content (see forgetSent). */
+    private static boolean deliverPrepared(PlayerRef playerRef, PreparedAsset prepared, boolean rebuildCommonAssets,
+                                           boolean resend) {
         if (playerRef == null || prepared == null) return false;
         PacketHandler packetHandler = playerRef.getPacketHandler();
         if (packetHandler == null) return false;
@@ -143,7 +145,7 @@ public final class DynamicAssetPublisher {
         byte[] data = prepared.data;
         String hash = prepared.hash;
         // Already on this connection's client with the same content: nothing to send.
-        if (uuid != null) {
+        if (uuid != null && !resend) {
             Map<String, String> delivered = deliveredFor(uuid, packetHandler);
             if (delivered != null && hash.equals(delivered.get(path))) return true;
         }
@@ -201,9 +203,24 @@ public final class DynamicAssetPublisher {
             String existing = pathFor(prepared.hash());
             if (existing != null) return existing;
             PreparedAsset publication = prepared.withPath(nonActivePath(prepared.path()));
-            if (!deliver(ref, publication)) return null;
+            if (!deliverPrepared(ref, publication, false, this.resendNext)) return null;
+            this.resendNext = false;
             remember(publication.path(), publication.hash());
             return publication.path();
+        }
+
+        /** Set by {@link #forgetSent}: the next image is sent even if its slot was recorded as holding it. */
+        private boolean resendNext;
+
+        /**
+         * Stops reusing images sent earlier (the shown slot stays protected): the next image is sent
+         * again under a slot the client isn't showing. Used when the map switches between Hytale's
+         * surface map and Cave Map, where the new image can match one shown minutes before (Cave
+         * Map at the same spot) and an old slot is not trusted to still show it.
+         */
+        void forgetSent() {
+            hashesByPath.clear();
+            resendNext = true;
         }
 
         private String pathFor(String hash) {
@@ -236,6 +253,6 @@ public final class DynamicAssetPublisher {
             return match.group(1) + ((Integer.parseInt(match.group(2)) + 1) & 15) + match.group(3);
         }
 
-        void clear() { hashesByPath.clear(); activePath = null; }
+        void clear() { hashesByPath.clear(); activePath = null; resendNext = false; }
     }
 }

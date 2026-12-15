@@ -1819,6 +1819,8 @@ public final class DapperMapSettingsPage
         row("vrange", "Height Filter Range", Kind.DROPDOWN, DynamicMinimapSetting.Field.MOB_VERTICAL_RANGE,
                 new Numbers(vrange, "blocks"), "How far above and below you creatures are shown.",
                 F_ENTITIES, DynamicMinimapSetting.Field.LIMIT_MOB_HEIGHT);
+        row("dynamic_size", "Dynamic Creature Marker Size", Kind.SWITCH, DynamicMinimapSetting.Field.DYNAMIC_CREATURE_SIZE,
+                ON_OFF, "Draw creatures smaller the further above or below you they are.", F_ENTITIES);
         row("critters", "Critter Markers", Kind.DROPDOWN, DynamicMinimapSetting.Field.CRITTER_FILTER,
                 indexed("critters", new String[]{"Show All", "Hide Ground", "Hide Flying", "Hide Both"},
                         DynamicMinimapSetting.CRITTERS_SHOW, DynamicMinimapSetting.CRITTERS_HIDE_GROUND,
