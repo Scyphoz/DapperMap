@@ -38,8 +38,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * generated); only chunks the HUD can show (plus a margin) are drawn; each chunk's image is
  * cached per reference height and reused until Hytale's change counters say one of the
  * sections it read changed (or {@link #TILE_MAX_AGE_MS} passes, for flowing fluids); the
- * reference height moves in steps, so walking over uneven floor doesn't redraw the map at
- * every block. Built on the render pool; underground detection runs on the world thread.
+ * reference height moves in steps of two even blocks, so walking over uneven floor doesn't
+ * redraw the map at every block and players at about the same height share images. Built on
+ * the render pool; underground detection runs on the world thread.
  */
 public final class DynamicCaveRenderer {
     private DynamicCaveRenderer() {
@@ -47,7 +48,10 @@ public final class DynamicCaveRenderer {
 
     /** Blocks below and above the reference height searched for a floor. */
     private static final int SCAN_DOWN = 12, SCAN_UP = 8;
-    /** The reference height follows the player's feet only once they are this many blocks away. */
+    /**
+     * The reference height follows the player's feet only once they are this many blocks away, and
+     * is always a multiple of it, so players a block apart in height share the same images.
+     */
     private static final int REFERENCE_STEP = 2;
     /**
      * Cave Map start depth: blocks the player's head must be below the ground level around them
@@ -58,8 +62,11 @@ public final class DynamicCaveRenderer {
     private static volatile int caveDepth = DEFAULT_CAVE_DEPTH;
     /** Cached chunk images with fluid in them are rebuilt at least this often (fluids have no change counter). */
     private static final long TILE_MAX_AGE_MS = 10_000L;
-    /** Cached chunk images kept (about 4 KB each); the cache is emptied when it fills. */
-    private static final int TILE_CACHE_LIMIT = 2048;
+    /**
+     * Cached chunk images kept per world (about 4 KB each, so 35 MB at most); the least recently
+     * used go first. One player's view needs 68 of them at the default zoom and 322 at the widest.
+     */
+    private static final int TILE_CACHE_LIMIT = 8192;
     /** World height in blocks and in sections (Hytale 0.8: 10 sections of 32). */
     private static final int WORLD_HEIGHT = ChunkUtil.HEIGHT, SECTIONS = ChunkUtil.HEIGHT_SECTIONS;
 
@@ -131,7 +138,8 @@ public final class DynamicCaveRenderer {
             View previous = this.view;
             // The reference height follows the feet in steps, so uneven floors don't redraw constantly.
             int reference = previous != null && previous.world() == world
-                    && Math.abs(by - previous.referenceY()) < REFERENCE_STEP ? previous.referenceY() : by;
+                    && Math.abs(by - previous.referenceY()) < REFERENCE_STEP ? previous.referenceY()
+                    : Math.floorDiv(by, REFERENCE_STEP) * REFERENCE_STEP;
             this.view = viewFor(world, reference, settings, palette);
             return this.view;
         }
@@ -256,7 +264,7 @@ public final class DynamicCaveRenderer {
      * world, so a render still running can store a tile after {@link #clearWorld}. A strong key
      * would then keep the removed world in memory.
      */
-    private static final java.util.Map<World, ConcurrentHashMap<TileKey, Tile>> TILES =
+    private static final java.util.Map<World, java.util.Map<TileKey, Tile>> TILES =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
     /**
@@ -265,6 +273,7 @@ public final class DynamicCaveRenderer {
      * is younger than {@link #TILE_MAX_AGE_MS}; otherwise it is rebuilt. Render pool only.
      */
     public static Tile tile(View view, int chunkX, int chunkZ) {
+        Tile cached = null;
         try {
             ChunkStore chunks = view.world().getChunkStore();
             Ref<ChunkStore> chunk = chunks.getChunkReference(ChunkUtil.indexChunk(chunkX, chunkZ));
@@ -290,16 +299,17 @@ public final class DynamicCaveRenderer {
                 fluids[sy] = fluidSection != null && !fluidSection.isEmpty() ? fluidSection : null;
                 fluid |= fluids[sy] != null;
                 signature = signature * 31L + System.identityHashCode(blockSection);
-                if (blockSection != null) signature = signature * 31L
-                        + ((blockSection.getLocalChangeCounter() & 0xFFFFL) << 16 | (blockSection.getGlobalChangeCounter() & 0xFFFFL));
+                // Every block change raises the local counter. The global counter also rises for light
+                // changes, in all nine chunks around an edit, and light isn't drawn: it is left out.
+                if (blockSection != null) signature = signature * 31L + (blockSection.getLocalChangeCounter() & 0xFFFFL);
                 signature = signature * 31L + System.identityHashCode(fluids[sy]);
             }
             TileKey key = new TileKey(ChunkUtil.indexChunk(chunkX, chunkZ), reference,
                     view.betterMapPalette(), view.step());
             long now = System.currentTimeMillis();
-            ConcurrentHashMap<TileKey, Tile> worldTiles =
-                    TILES.computeIfAbsent(view.world(), ignored -> new ConcurrentHashMap<>());
-            Tile cached = worldTiles.get(key);
+            java.util.Map<TileKey, Tile> worldTiles =
+                    TILES.computeIfAbsent(view.world(), ignored -> DapperMapUtil.lruMap(TILE_CACHE_LIMIT, true));
+            cached = worldTiles.get(key);
             // Unchanged sections: reuse (images with fluid also expire, as fluids flow without a counter).
             if (cached != null && cached.signature() == signature
                     && (!cached.fluid() || now - cached.builtMs() < TILE_MAX_AGE_MS)) return cached;
@@ -307,10 +317,12 @@ public final class DynamicCaveRenderer {
             int[] palette = view.betterMapPalette()
                     ? dev.scyphoz.dappermap.integration.BetterMapIntegration.cavePalette() : null;
             Tile built = build(tables, blocks, fluids, tints, reference, view.step(), palette, signature, now, fluid);
-            DapperMapUtil.putBounded(worldTiles, key, built, TILE_CACHE_LIMIT);
+            worldTiles.put(key, built);
             return built;
         } catch (RuntimeException | LinkageError unreadable) {
-            return null;
+            // Blocks changing while they were read: keep the last image rather than leave a hole.
+            // Its signature is out of date, so the next terrain check builds it again.
+            return cached;
         }
     }
 
@@ -341,19 +353,38 @@ public final class DynamicCaveRenderer {
         int[] argb = new int[size * size];
         // Standing height per pixel (Integer.MIN_VALUE = no floor), for the relief shading.
         int[] stand = new int[size * size];
-        // One column's collision flags over the scan window (+1 below and above), read once per
-        // column: each block is read a single time instead of once per candidate height.
-        int low = reference - SCAN_DOWN - 1;
-        byte[] column = new byte[SCAN_DOWN + SCAN_UP + 3];
+        // The scan window (one block more below and above) as bits: bit 0 is height `low`. Each
+        // column's solid blocks are one number, so its floor is found with a few bit operations.
+        int low = reference - SCAN_DOWN - 1, windowBlocks = SCAN_DOWN + SCAN_UP + 3;
+        long window = (1L << windowBlocks) - 1L;
+        // Below the world counts as solid and above it as open; both are known.
+        long belowWorld = low < 0 ? (1L << Math.min(windowBlocks, -low)) - 1L : 0L;
+        long known = belowWorld | (low + windowBlocks > WORLD_HEIGHT ? window & (-1L << Math.max(0, WORLD_HEIGHT - low)) : 0L);
+        // Solid blocks of the loaded sections in the window (two at most: it is under 32 blocks high).
+        int firstSection = Math.max(0, low >> 5), lastSection = Math.min(SECTIONS - 1, (low + windowBlocks - 1) >> 5);
+        int[] lowerSolid = null, upperSolid = null;
+        int lowerShift = 0, upperShift = 0;
+        for (int sectionY = firstSection; sectionY <= lastSection; sectionY++) {
+            if (blocks[sectionY] == null) continue; // Not loaded: its bits stay unknown.
+            int shift = (sectionY << 5) - low; // Window bit of the section's lowest block (negative: below the window).
+            known |= shiftBits(0xFFFFFFFFL, shift) & window;
+            int[] solid = solidColumns(tables, blocks[sectionY], Math.max(0, -shift), Math.min(31, windowBlocks - 1 - shift), step);
+            if (lowerSolid == null) { lowerSolid = solid; lowerShift = shift; }
+            else { upperSolid = solid; upperShift = shift; }
+        }
+        int referenceBit = reference - low;
         for (int pz = 0; pz < size; pz++) {
             for (int px = 0; px < size; px++) {
                 int lx = px * step, lz = pz * step, i = pz * size + px;
-                for (int k = 0; k < column.length; k++) column[k] = (byte) collides(tables, blocks, lx, low + k, lz);
-                int feet = findStanding(column, reference - low);
-                if (feet != Integer.MIN_VALUE) feet += low;
+                long solid = belowWorld;
+                if (lowerSolid != null) solid |= shiftBits(lowerSolid[i] & 0xFFFFFFFFL, lowerShift);
+                if (upperSolid != null) solid |= shiftBits(upperSolid[i] & 0xFFFFFFFFL, upperShift);
+                solid &= window;
+                int standingBit = nearestStanding(solid, known & ~solid, referenceBit);
+                int feet = standingBit < 0 ? Integer.MIN_VALUE : low + standingBit;
                 stand[i] = feet;
                 if (feet == Integer.MIN_VALUE) {
-                    argb[i] = rockOrOpen(column, reference - low, palette);
+                    argb[i] = rockOrOpen(solid, known, referenceBit, palette);
                     continue;
                 }
                 int floorBlock = blockAt(blocks, lx, feet - 1, lz);
@@ -384,7 +415,7 @@ public final class DynamicCaveRenderer {
             }
         }
         // FNV-1a over the pixels: what the probe compares to spot a changed chunk.
-        long hash = 0xCBF29CE484222325L;
+        long hash = DapperMapUtil.FNV64_OFFSET;
         for (int pixel : argb) hash = (hash ^ pixel) * 0x100000001B3L;
         return new Tile(image(argb, size), hash == 0L ? 1L : hash, signature, now, fluid);
     }
@@ -397,41 +428,61 @@ public final class DynamicCaveRenderer {
         return new BufferedImage(model, raster, false, null);
     }
 
+    /** {@code bits} moved up by {@code shift}, or down when it is negative (within 64 either way). */
+    private static long shiftBits(long bits, int shift) {
+        return shift >= 0 ? bits << shift : bits >>> -shift;
+    }
+
     /**
-     * Index in {@code column} the player would stand at (the air block above a floor, with two
-     * blocks of headroom) nearest {@code reference}: the reference first, then one block further
-     * below and above each time. Integer.MIN_VALUE when there is none in the window (or the
-     * blocks there aren't loaded). {@code column}: collision flags (1, 0, -1 unknown) from the
-     * window's bottom.
+     * Bit the player would stand at (an open block with a solid one below it and an open one above)
+     * nearest {@code reference}, the lower one when two are equally near; -1 when there is none.
+     * {@code solid} and {@code open}: one column's blocks, one bit per height. Unknown blocks are
+     * in neither, so nothing stands on or in them.
      */
-    private static int findStanding(byte[] column, int reference) {
-        for (int d = 0; d <= Math.max(SCAN_DOWN, SCAN_UP); d++) {
-            if (d <= SCAN_DOWN && standable(column, reference - d)) return reference - d;
-            if (d > 0 && d <= SCAN_UP && standable(column, reference + d)) return reference + d;
-        }
-        return Integer.MIN_VALUE;
+    private static int nearestStanding(long solid, long open, int reference) {
+        long standing = solid << 1 & open & open >>> 1;
+        long atOrBelow = standing & (2L << reference) - 1L, above = standing >>> reference + 1;
+        // The highest bit at or below the reference, and the lowest bit above it.
+        int below = atOrBelow == 0L ? -1 : 63 - Long.numberOfLeadingZeros(atOrBelow);
+        if (above == 0L) return below;
+        int higher = reference + 1 + Long.numberOfTrailingZeros(above);
+        return below >= 0 && reference - below <= higher - reference ? below : higher;
     }
 
-    /** A colliding block below {@code feet}, and no colliding block at feet or head height. */
-    private static boolean standable(byte[] column, int feet) {
-        return column[feet - 1] == 1 && column[feet] == 0 && column[feet + 1] == 0;
-    }
-
-    /** Rock (solid at the reference or head height), open space, or empty when unknown. */
-    private static int rockOrOpen(byte[] column, int reference, int[] palette) {
-        int feet = column[reference], head = column[reference + 1];
-        if (feet < 0 && head < 0) return 0; // Not loaded: left empty.
-        boolean rock = feet == 1 || head == 1;
+    /** Rock (solid at the reference or head height), open space, or empty when unknown. Bits as above. */
+    private static int rockOrOpen(long solid, long known, int reference, int[] palette) {
+        if ((known >>> reference & 3L) == 0L) return 0; // Not loaded: left empty.
+        boolean rock = (solid >>> reference & 3L) != 0L;
         if (palette != null) return rock ? palette[P_WALL] : palette[P_OPEN];
         return rock ? ROCK : OPEN;
     }
 
-    /** 1 collides, 0 doesn't, -1 unknown (section not loaded). Below the world counts as solid. */
-    private static int collides(AssetTables tables, BlockSection[] blocks, int lx, int y, int lz) {
-        if (y < 0) return 1;
-        if (y >= WORLD_HEIGHT) return 0;
-        int block = blockAt(blocks, lx, y, lz);
-        return block < 0 ? -1 : (blockClass(tables, block) & HeightmapColumn.CLASS_COLLIDES) != 0 ? 1 : 0;
+    /**
+     * Heights of a section needed before it is read in bulk. Hytale's bulk read always covers the
+     * whole section, so a thinner slice, or a sparse sample at wide zooms, is faster block by block.
+     */
+    private static final int BULK_READ_HEIGHTS = 6;
+
+    /**
+     * Which blocks of a section collide: one number per pixel's column, bit = height in the
+     * section. Only heights {@code from..to} are needed; other bits may be set or not.
+     */
+    private static int[] solidColumns(AssetTables tables, BlockSection section, int from, int to, int step) {
+        int size = ChunkUtil.SIZE / step;
+        int[] solid = new int[size * size];
+        if (step == 1 && to - from + 1 >= BULK_READ_HEIGHTS) {
+            // One pass under one lock (columns come in pixel order); Hytale builds its own map
+            // images this way. The second output, opaque blocks, isn't used.
+            section.columnOccupancy(block -> blockClass(tables, block), solid, new int[solid.length]);
+            return solid;
+        }
+        for (int i = 0; i < solid.length; i++) {
+            int x = i % size * step, z = i / size * step, bits = 0;
+            for (int y = from; y <= to; y++)
+                if ((blockClass(tables, section.get(x, y, z)) & HeightmapColumn.CLASS_COLLIDES) != 0) bits |= 1 << y;
+            solid[i] = bits;
+        }
+        return solid;
     }
 
     /** Block id at a local position, or -1 when its section isn't loaded. */
