@@ -135,6 +135,20 @@ public final class DynamicCaveRenderer {
             this.view = viewFor(world, reference, settings, palette);
             return this.view;
         }
+
+        /**
+         * The current view redone for the player's settings, between underground checks. A zoom,
+         * shape, rotation or resolution change then draws the right area on its first render
+         * instead of the old area first. No world reads, and it doesn't count as a check. Null on
+         * the surface. World thread.
+         */
+        public View refresh(DynamicMinimapSetting settings) {
+            View current = this.view;
+            if (current == null) return null;
+            View updated = viewFor(current.world(), current.referenceY(), settings, current.betterMapPalette());
+            if (!updated.equals(current)) this.view = updated; // Unchanged: keep the same object.
+            return this.view;
+        }
     }
 
     /**
@@ -235,12 +249,18 @@ public final class DynamicCaveRenderer {
     public record Tile(BufferedImage image, long hash, long signature, long builtMs, boolean fluid) { }
 
     /** Tiles are shared by every player at the same reference height, palette and step. */
-    private record TileKey(World world, long chunk, int referenceY, boolean palette, int step) { }
-
-    private static final ConcurrentHashMap<TileKey, Tile> TILES = new ConcurrentHashMap<>();
+    private record TileKey(long chunk, int referenceY, boolean palette, int step) { }
 
     /**
-     * The cave image of chunk (cx, cz) for a view, or null when the chunk isn't loaded. A cached
+     * Cached tiles per world. Weakly keyed: Hytale announces a world's removal before it stops the
+     * world, so a render still running can store a tile after {@link #clearWorld}. A strong key
+     * would then keep the removed world in memory.
+     */
+    private static final java.util.Map<World, ConcurrentHashMap<TileKey, Tile>> TILES =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    /**
+     * The cave image of chunk (chunkX, chunkZ) for a view, or null when the chunk isn't loaded. A cached
      * image is reused while the sections it read are unchanged (Hytale's change counters) and it
      * is younger than {@link #TILE_MAX_AGE_MS}; otherwise it is rebuilt. Render pool only.
      */
@@ -255,8 +275,10 @@ public final class DynamicCaveRenderer {
             int lastSection = Math.min(SECTIONS - 1, (reference + SCAN_UP + 2) >> 5);
             BlockSection[] blocks = new BlockSection[SECTIONS];
             FluidSection[] fluids = new FluidSection[SECTIONS];
-            // Signature: which section objects were read and their change counters.
-            long signature = 1L;
+            // One set of block data for the whole image, even if assets reload while it is built.
+            AssetTables tables = assetTables;
+            // Signature: the block data used, which section objects were read and their change counters.
+            long signature = tables.generation;
             boolean fluid = false;
             for (int sy = firstSection; sy <= lastSection; sy++) {
                 Ref<ChunkStore> section = chunks.getChunkSectionReference(chunkX, sy, chunkZ);
@@ -272,18 +294,20 @@ public final class DynamicCaveRenderer {
                         + ((blockSection.getLocalChangeCounter() & 0xFFFFL) << 16 | (blockSection.getGlobalChangeCounter() & 0xFFFFL));
                 signature = signature * 31L + System.identityHashCode(fluids[sy]);
             }
-            TileKey key = new TileKey(view.world(), ChunkUtil.indexChunk(chunkX, chunkZ), reference,
+            TileKey key = new TileKey(ChunkUtil.indexChunk(chunkX, chunkZ), reference,
                     view.betterMapPalette(), view.step());
             long now = System.currentTimeMillis();
-            Tile cached = TILES.get(key);
+            ConcurrentHashMap<TileKey, Tile> worldTiles =
+                    TILES.computeIfAbsent(view.world(), ignored -> new ConcurrentHashMap<>());
+            Tile cached = worldTiles.get(key);
             // Unchanged sections: reuse (images with fluid also expire, as fluids flow without a counter).
             if (cached != null && cached.signature() == signature
                     && (!cached.fluid() || now - cached.builtMs() < TILE_MAX_AGE_MS)) return cached;
             BlockChunk tints = chunk.getStore().getComponentConcurrent(chunk, BlockChunk.getComponentType());
             int[] palette = view.betterMapPalette()
                     ? dev.scyphoz.dappermap.integration.BetterMapIntegration.cavePalette() : null;
-            Tile built = build(blocks, fluids, tints, reference, view.step(), palette, signature, now, fluid);
-            DapperMapUtil.putBounded(TILES, key, built, TILE_CACHE_LIMIT);
+            Tile built = build(tables, blocks, fluids, tints, reference, view.step(), palette, signature, now, fluid);
+            DapperMapUtil.putBounded(worldTiles, key, built, TILE_CACHE_LIMIT);
             return built;
         } catch (RuntimeException | LinkageError unreadable) {
             return null;
@@ -298,20 +322,20 @@ public final class DynamicCaveRenderer {
 
     /** Drops cached images of a removed world. */
     public static void clearWorld(World world) {
-        if (world != null) TILES.keySet().removeIf(key -> key.world() == world);
+        if (world != null) TILES.remove(world);
     }
 
-    /** Plugin shutdown or asset reload: forget every cached image and colour. */
+    /**
+     * Block or fluid assets were loaded or reloaded, or the plugin is shutting down: forget every
+     * cached image and all block data. The next terrain check rebuilds what players can see. Any thread.
+     */
     public static void clear() {
+        assetTables = new AssetTables(); // First, so an image started from here on uses the new data.
         TILES.clear();
-        TINTED_COLOURS.clear();
-        FLUID_COLOURS.clear();
-        blockClasses = new int[0];
-        blockColours = new int[0];
     }
 
     /** Builds one chunk's image: one pixel per {@code step} blocks (32 / step pixels square). */
-    private static Tile build(BlockSection[] blocks, FluidSection[] fluids, BlockChunk tints, int reference,
+    private static Tile build(AssetTables tables, BlockSection[] blocks, FluidSection[] fluids, BlockChunk tints, int reference,
                               int step, int[] palette, long signature, long now, boolean fluid) {
         int size = ChunkUtil.SIZE / step;
         int[] argb = new int[size * size];
@@ -324,7 +348,7 @@ public final class DynamicCaveRenderer {
         for (int pz = 0; pz < size; pz++) {
             for (int px = 0; px < size; px++) {
                 int lx = px * step, lz = pz * step, i = pz * size + px;
-                for (int k = 0; k < column.length; k++) column[k] = (byte) collides(blocks, lx, low + k, lz);
+                for (int k = 0; k < column.length; k++) column[k] = (byte) collides(tables, blocks, lx, low + k, lz);
                 int feet = findStanding(column, reference - low);
                 if (feet != Integer.MIN_VALUE) feet += low;
                 stand[i] = feet;
@@ -340,7 +364,7 @@ public final class DynamicCaveRenderer {
                     colour = difference >= 3 ? palette[P_FLOOR_HIGH] : difference <= -3 ? palette[P_FLOOR_LOW] : palette[P_FLOOR_MID];
                 } else {
                     // Hytale block colour, brighter above the player and darker below.
-                    colour = shade(blockColour(floorBlock, tints, lx, lz),
+                    colour = shade(blockColour(tables, floorBlock, tints, lx, lz),
                             DapperMapUtil.clamp(100 + difference * 5, 50, 130) / 100.0F);
                 }
                 // Relief: a floor below its west or north neighbour is shaded, one above it lit.
@@ -354,7 +378,7 @@ public final class DynamicCaveRenderer {
                 if (fluidId != 0) {
                     int depth = 1;
                     while (depth < 6 && fluidAt(fluids, lx, feet + depth, lz) == fluidId) depth++;
-                    colour = fluidColour(colour, fluidId, depth, palette);
+                    colour = fluidColour(tables, colour, fluidId, depth, palette);
                 }
                 argb[i] = colour;
             }
@@ -403,11 +427,11 @@ public final class DynamicCaveRenderer {
     }
 
     /** 1 collides, 0 doesn't, -1 unknown (section not loaded). Below the world counts as solid. */
-    private static int collides(BlockSection[] blocks, int lx, int y, int lz) {
+    private static int collides(AssetTables tables, BlockSection[] blocks, int lx, int y, int lz) {
         if (y < 0) return 1;
         if (y >= WORLD_HEIGHT) return 0;
         int block = blockAt(blocks, lx, y, lz);
-        return block < 0 ? -1 : (blockClass(block) & HeightmapColumn.CLASS_COLLIDES) != 0 ? 1 : 0;
+        return block < 0 ? -1 : (blockClass(tables, block) & HeightmapColumn.CLASS_COLLIDES) != 0 ? 1 : 0;
     }
 
     /** Block id at a local position, or -1 when its section isn't loaded. */
@@ -428,13 +452,37 @@ public final class DynamicCaveRenderer {
     // Block classes and colours (cached; Hytale's own data)
     // ---------------------------------------------------------------------------------
 
-    /** Hytale's block class flags by block id, stored +1 (0 = not looked up yet). Benign races. */
-    private static volatile int[] blockClasses = new int[0];
+    /**
+     * Block and fluid data looked up from Hytale's assets, filled in as blocks are first seen.
+     * Replaced as a whole when assets reload, so an image still being built with the old data can
+     * neither put it back nor leave a stale image behind (the generation is part of its signature).
+     * The tables are shared between render threads: two filling one at once only repeat a lookup.
+     */
+    private static final class AssetTables {
+        private static final java.util.concurrent.atomic.AtomicLong GENERATIONS = new java.util.concurrent.atomic.AtomicLong();
+        /** Different for every set of tables. */
+        final long generation = GENERATIONS.incrementAndGet();
+        /** Hytale's block class flags by block id, stored +1 (0 = not looked up yet). */
+        volatile int[] blockClasses = new int[0];
+        /**
+         * Colour per block id (ARGB; 0 = not looked up yet, {@link #TINTED} = depends on the biome
+         * tint, see {@link #tintedColours}). Most cave blocks aren't tinted, so a pixel's colour is
+         * usually one array read.
+         */
+        volatile int[] blockColours = new int[0];
+        /** Colours of biome-tinted blocks by (block id, tint). */
+        final ConcurrentHashMap<Long, Integer> tintedColours = new ConcurrentHashMap<>();
+        /** Fluid colour and lava flag by fluid id: {ARGB, 1 for lava}. */
+        final ConcurrentHashMap<Integer, int[]> fluidColours = new ConcurrentHashMap<>();
+    }
+
+    /** The block data in use; replaced by {@link #clear}. */
+    private static volatile AssetTables assetTables = new AssetTables();
 
     /** Hytale's collides/opaque flags for a block id (HeightmapColumn.BLOCK_CLASS), cached. */
-    private static int blockClass(int block) {
+    private static int blockClass(AssetTables tables, int block) {
         if (block <= 0) return 0; // Empty.
-        int[] classes = blockClasses;
+        int[] classes = tables.blockClasses;
         if (block < classes.length && classes[block] != 0) return classes[block] - 1;
         int flags;
         try {
@@ -445,26 +493,18 @@ public final class DynamicCaveRenderer {
         if (block < 1 << 16) { // Ids are small; grow the table on demand.
             if (block >= classes.length) classes = java.util.Arrays.copyOf(classes, Math.max(block + 1, classes.length * 2));
             classes[block] = flags + 1;
-            blockClasses = classes;
+            tables.blockClasses = classes;
         }
         return flags;
     }
 
-    /**
-     * Colour per block id (ARGB; 0 = not looked up yet, {@link #TINTED} = depends on the biome
-     * tint, see {@link #TINTED_COLOURS}). Most cave blocks aren't tinted, so a pixel's colour is
-     * usually one array read. Benign races, as for {@link #blockClasses}.
-     */
-    private static volatile int[] blockColours = new int[0];
-    /** Marks a biome-tinted block in {@link #blockColours} (never a real colour: alpha is 0). */
+    /** Marks a biome-tinted block in {@link AssetTables#blockColours} (never a real colour: alpha is 0). */
     private static final int TINTED = 1;
-    /** Colours of biome-tinted blocks by (block id, tint). */
-    private static final ConcurrentHashMap<Long, Integer> TINTED_COLOURS = new ConcurrentHashMap<>();
 
     /** A block's map colour, as Hytale's surface map colours it (biome tint included where it applies). */
-    private static int blockColour(int block, BlockChunk tints, int lx, int lz) {
+    private static int blockColour(AssetTables tables, int block, BlockChunk tints, int lx, int lz) {
         if (block <= 0) return FALLBACK_BLOCK;
-        int[] colours = blockColours;
+        int[] colours = tables.blockColours;
         int known = block < colours.length ? colours[block] : 0;
         if (known != 0 && known != TINTED) return known;
         if (known == 0) {
@@ -481,7 +521,7 @@ public final class DynamicCaveRenderer {
             if (block < 1 << 16) {
                 if (block >= colours.length) colours = java.util.Arrays.copyOf(colours, Math.max(block + 1, colours.length * 2));
                 colours[block] = known;
-                blockColours = colours;
+                tables.blockColours = colours;
             }
             if (!tinted) return known;
         }
@@ -492,18 +532,19 @@ public final class DynamicCaveRenderer {
             // No tint data: the untinted colour.
         }
         long key = (long) block << 32 | (tint & 0xFFFFFFFFL);
-        Integer colour = TINTED_COLOURS.get(key);
+        Integer colour = tables.tintedColours.get(key);
         if (colour == null) {
             BlockType type = null;
             try { type = BlockType.getAssetMap().getAsset(block); } catch (RuntimeException | LinkageError ignored) { }
             colour = colourOf(block, tint, type);
-            DapperMapUtil.putBounded(TINTED_COLOURS, key, colour, 8192);
+            DapperMapUtil.putBounded(tables.tintedColours, key, colour, 8192);
         }
         return colour;
     }
 
     /** Hytale's surface-map colour for a block and tint, else its particle colour, else grey. */
     private static int colourOf(int block, int tint, BlockType type) {
+        if (type == null) return FALLBACK_BLOCK; // Hytale colours an unknown block black.
         int colour = hytaleBlockColour(block, tint);
         return colour != 0 ? colour : particleColour(type);
     }
@@ -561,15 +602,12 @@ public final class DynamicCaveRenderer {
         }
     }
 
-    /** Fluid colour and lava flag by fluid id: {ARGB, 1 for lava}. */
-    private static final ConcurrentHashMap<Integer, int[]> FLUID_COLOURS = new ConcurrentHashMap<>();
-
     /**
      * A floor colour seen through {@code depth} blocks of fluid: Hytale's fluid colour (or the
      * BetterMap palette's water and lava colours) laid over it, stronger for deeper fluid.
      */
-    private static int fluidColour(int floor, int fluidId, int depth, int[] palette) {
-        int[] fluid = FLUID_COLOURS.computeIfAbsent(fluidId, DynamicCaveRenderer::lookupFluid);
+    private static int fluidColour(AssetTables tables, int floor, int fluidId, int depth, int[] palette) {
+        int[] fluid = tables.fluidColours.computeIfAbsent(fluidId, DynamicCaveRenderer::lookupFluid);
         boolean lava = fluid[1] == 1;
         if (palette != null) return lava ? palette[P_LAVA] : depth <= 2 ? palette[P_WATER_SHALLOW] : palette[P_WATER_DEEP];
         if (lava) return fluid[0]; // Lava hides the floor.

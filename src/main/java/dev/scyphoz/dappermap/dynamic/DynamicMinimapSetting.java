@@ -302,7 +302,6 @@ public final class DynamicMinimapSetting {
         return this.fontTitle << 16 | this.fontHeadings << 8 | this.fontValues;
     }
 
-    /** A marker size scaled by a Marker Size percentage (never below 4 HUD units). */
     /**
      * Dynamic Creature Marker Size: the drawn size (percent) of a creature {@code heightGap} blocks
      * above or below the player. Three bands from the Height Filter Range R (used as the scale even
@@ -318,6 +317,12 @@ public final class DynamicMinimapSetting {
         return gap <= Math.max(near + 1.0D, range * 2.0D / 3.0D) ? 70 : 40;
     }
 
+    /** A drawn creature marker size after {@link #creatureHeightPercent} (6 HUD units minimum); HUD and preview. */
+    public static int heightScaled(int size, int heightPercent) {
+        return heightPercent == 100 ? size : Math.max(6, Math.round(size * heightPercent / 100.0F));
+    }
+
+    /** A marker size scaled by a Marker Size percentage (never below 4 HUD units). */
     public static int scaledBy(int size, int percent) {
         return percent == 100 ? size : Math.max(4, Math.round(size * percent / 100.0F));
     }

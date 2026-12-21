@@ -807,7 +807,8 @@ public final class DapperMapSettingsPage
 
         builder.set(selector + " #RowLabel.Text", this.rowLabel(row));
 
-        builder.set(selector + " #RowDescription.Text", this.description(row.id));
+        // With a server-limit note when an admin limits it (Cave Map off for everyone).
+        builder.set(selector + " #RowDescription.Text", this.rowDescription(row.id));
 
         boolean on = toggleValue(row.id, settings);
         builder.set(selector + " #ToggleOn.Visible", on);
@@ -1315,7 +1316,7 @@ public final class DapperMapSettingsPage
             case SPEED -> this.displaySpeed(value);
             case RESOLUTION -> this.lang.format("unit.px", value + limit.unit, "value", value);
             case ZOOM -> this.lang.format("unit.blocks", value + limit.unit, "value", value);
-            case CAVES -> value == 1 ? this.lang.get("limit.caves.allowed", "Allowed")
+            case CAVES -> value == 1 ? this.lang.get("limit.caves.allowed_all", "Allowed")
                     : this.lang.get("limit.caves.off_all", "Off for everyone");
             default -> Integer.toString(value); // Creature counts have no unit.
         };

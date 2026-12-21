@@ -454,6 +454,7 @@ limit.applied.caves = 洞穴地图
 limit.status.caves = 洞穴地图
 limit.caves.allowed = 允许
 limit.caves.off = 关闭
+limit.caves.allowed_all = 允许
 limit.caves.off_all = 为所有人关闭
 reply.on = 开启
 reply.off = 关闭

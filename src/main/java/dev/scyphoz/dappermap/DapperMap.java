@@ -1,6 +1,11 @@
 package dev.scyphoz.dappermap;
 
+import com.hypixel.hytale.assetstore.event.LoadedAssetsEvent;
+import com.hypixel.hytale.assetstore.map.BlockTypeAssetMap;
+import com.hypixel.hytale.assetstore.map.IndexedLookupTableAssetMap;
 import com.hypixel.hytale.component.Ref;
+import com.hypixel.hytale.server.core.asset.type.blocktype.config.BlockType;
+import com.hypixel.hytale.server.core.asset.type.fluid.Fluid;
 import com.hypixel.hytale.server.core.event.events.player.PlayerConnectEvent;
 import com.hypixel.hytale.server.core.event.events.player.PlayerDisconnectEvent;
 import com.hypixel.hytale.server.core.event.events.player.PlayerReadyEvent;
@@ -12,6 +17,7 @@ import com.hypixel.hytale.server.core.universe.world.storage.EntityStore;
 import com.hypixel.hytale.server.core.util.Config;
 import dev.scyphoz.dappermap.commands.DapperMapCommand;
 import dev.scyphoz.dappermap.config.DapperMapConfig;
+import dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer;
 import dev.scyphoz.dappermap.dynamic.DynamicCreatureIcons;
 import dev.scyphoz.dappermap.dynamic.DynamicEntityScanner;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapRenderer;
@@ -48,8 +54,8 @@ public class DapperMap extends JavaPlugin {
         DapperMapUtil.setPngCompression(config.get().getPngCompressionLevel());
         // Colour limit for full-colour terrain images (0 = full colour).
         DynamicMinimapRenderer.setTerrainColours(config.get().getTerrainColours());
-        // Cave Map start depth below Hytale's surface height.
-        dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer.setCaveDepth(config.get().getCaveMapDepth());
+        // Cave Map start depth below the ground level around the player.
+        DynamicCaveRenderer.setCaveDepth(config.get().getCaveMapDepth());
         this.sessions.setDataDirectory(this.getDataDirectory());
         // Creature face icons saved between restarts (render pool I/O only; size-capped).
         DynamicCreatureIcons.configureDiskCache(
@@ -62,8 +68,13 @@ public class DapperMap extends JavaPlugin {
         this.getCommandRegistry().registerCommand(new DapperMapCommand("dappermap", "dappermap.command.desc", this.sessions) /* Key: translated by each player's game. */);
         this.getEventRegistry().registerGlobal(RemoveWorldEvent.class, event -> {
             NativeWorldMapIntegration.clearWorld(event.getWorld());
-            dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer.clearWorld(event.getWorld()); // Cave Map images.
+            DynamicCaveRenderer.clearWorld(event.getWorld()); // Cave Map images.
         });
+        // Cave Map remembers block and fluid colours: look them up again when those assets (re)load.
+        this.getEventRegistry().register(LoadedAssetsEvent.class, BlockType.class,
+                (LoadedAssetsEvent<String, BlockType, BlockTypeAssetMap<String, BlockType>> event) -> DynamicCaveRenderer.clear());
+        this.getEventRegistry().register(LoadedAssetsEvent.class, Fluid.class,
+                (LoadedAssetsEvent<String, Fluid, IndexedLookupTableAssetMap<String, Fluid>> event) -> DynamicCaveRenderer.clear());
         // Starts or restores a player's minimap once Hytale reports the player is ready
         // (fires on every world join, and after Universe.resetPlayer).
         this.getEventRegistry().registerGlobal(PlayerReadyEvent.class, this::onPlayerReady);
@@ -119,10 +130,10 @@ public class DapperMap extends JavaPlugin {
         try { serverStopping = com.hypixel.hytale.server.core.HytaleServer.get().isShuttingDown(); }
         catch (RuntimeException failure) { serverStopping = true; }
         this.sessions.stopAll(!serverStopping);
-        dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer.clear(); // Cave Map images and colours.
         // Stops the thread that runs blocking world-map providers (spawn) off the world thread.
         NativeWorldMapIntegration.shutdown();
         DynamicMinimapSession.shutdownRendering();
+        DynamicCaveRenderer.clear(); // Cave Map images and colours, once no new render can start.
     }
 
     public static Config<DapperMapConfig> getConfig() {

@@ -905,9 +905,11 @@ public final class DynamicMinimapRenderer {
      * map units. The preview draws it from the page's settings (on/off, style, colour, Marker
      * Size). {@code key}: creature or player icon key (icons only); {@code image}: world-map or
      * BetterMap icon name (null for an imageless dot); {@code rgb}: the marker's own tint;
-     * {@code baseSize}: its size before Marker Size and map-size growth.
+     * {@code baseSize}: its size before Marker Size and map-size growth; {@code heightPercent}:
+     * Dynamic Creature Marker Size's shrink for its height gap (100 = none).
      */
-    public record PreviewMarker(int kind, double x, double y, String key, String image, int rgb, int baseSize) { }
+    public record PreviewMarker(int kind, double x, double y, String key, String image, int rgb, int baseSize,
+                                int heightPercent) { }
 
     /**
      * The live HUD's state for the settings preview: terrain, pan, readouts as shown and its
@@ -1072,6 +1074,7 @@ public final class DynamicMinimapRenderer {
                 : marker.kind() == MARKER_PLAYER ? preview.markerPlayers : preview.markerMap;
         int size = DynamicMinimapSetting.scaledBy(Math.max(8, icon ? marker.baseSize()
                 : preview.scaledMarkerSize(marker.baseSize())), percent);
+        size = DynamicMinimapSetting.heightScaled(size, marker.heightPercent()); // As the HUD draws it.
         double x = marker.x() * ratio, y = marker.y() * ratio;
         drawPreviewAsset(g, decoded, image, mapX + x - size / 2.0, mapY + y - size / 2.0, size);
         occupied.add(new double[]{x, y});

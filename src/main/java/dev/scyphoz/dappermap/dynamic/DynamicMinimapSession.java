@@ -339,7 +339,7 @@ public final class DynamicMinimapSession {
     /**
      * Projects one marker the same way as {@link #projectCachedMarkers} (map angle, buffer pan,
      * edge clamping) and adds it for the preview, centred in map units, when it is on the map.
-     * World thread. Sizes stay unscaled: the preview applies the page's Marker Size.
+     * World thread. Sizes stay unscaled: the preview applies Marker Size and the height shrink.
      */
     private void addPreviewMarker(List<DynamicMinimapRenderer.PreviewMarker> out, DynamicMinimapMarker marker) {
         if (this.hud == null || Double.isNaN(this.bufferCenterX)) return;
@@ -375,7 +375,7 @@ public final class DynamicMinimapSession {
         if (x < 0 || y < 0 || x > mapSize || y > mapSize) return; // Off the map.
         boolean icon = marker.style == Style.CREATURE || marker.style == Style.PLAYER;
         out.add(new DynamicMinimapRenderer.PreviewMarker(kind, x, y, icon ? marker.assetPath : null,
-                icon ? null : marker.assetPath, marker.rgb(), marker.size));
+                icon ? null : marker.assetPath, marker.rgb(), marker.size, marker.heightPercent));
     }
 
     private double bufferCenterX = Double.NaN;
@@ -1092,14 +1092,18 @@ public final class DynamicMinimapSession {
             long now = System.currentTimeMillis();
             // Cave Map (DapperMap's own cave view while underground), checked at most every
             // CAVE_CHECK_MS rather than on every tick (up to 40 times a second).
-            // The underground state is tracked even while Cave Map is off (a heightmap read on the
-            // surface, a few block reads underground), so turning it on starts from where the
-            // player really is instead of from the surface, which strict entry rules may refuse.
+            // The underground state is tracked even while Cave Map is off (one heightmap read in the
+            // open, up to 25 under cover, no block reads), so turning it on starts from where the
+            // player really is instead of from the surface.
             if (now - this.lastCaveCheckMs >= CAVE_CHECK_MS) {
                 this.lastCaveCheckMs = now;
                 // BetterMap's cave colours when its integration is on (null if they can't be read).
                 boolean palette = this.settings.betterMapEnabled && BetterMapIntegration.cavePalette() != null;
                 this.trackedCaveView = this.caveTracker.update(world, x, y, z, this.settings, palette);
+            } else if (this.settings.caveMap && this.trackedCaveView != null) {
+                // Between checks: a zoom, shape, rotation or resolution change applies at once, so
+                // the first redraw already covers the right area (settings only, no world reads).
+                this.trackedCaveView = this.caveTracker.refresh(this.settings);
             }
             DynamicCaveRenderer.View caveView = this.settings.caveMap ? this.trackedCaveView : null;
             boolean caveChanged = !java.util.Objects.equals(caveView, this.lastCaveView);
@@ -1988,7 +1992,7 @@ public final class DynamicMinimapSession {
             int size = DynamicMinimapSetting.scaledBy(Math.max(8, marker.style == Style.CREATURE || marker.style == Style.PLAYER
                     ? marker.size : this.settings.scaledMarkerSize(marker.size)), this.markerSizePercent(marker));
             // Dynamic Creature Marker Size: creatures far above or below drawn smaller (6 units minimum).
-            if (marker.heightPercent != 100) size = Math.max(6, Math.round(size * marker.heightPercent / 100.0F));
+            size = DynamicMinimapSetting.heightScaled(size, marker.heightPercent);
             // Compass alert: during the "on" half of the pulse the marker shows its alert look and
             // grows a little about the same centre (edge clamping keeps using its normal size).
             boolean alertOn = this.pulseOn && this.alerting(marker, projectionTime);
