@@ -3,6 +3,8 @@ package dev.scyphoz.dappermap.dynamic;
 import com.hypixel.hytale.component.Ref;
 import com.hypixel.hytale.component.Store;
 import com.hypixel.hytale.math.util.ChunkUtil;
+import com.hypixel.hytale.protocol.Color;
+import com.hypixel.hytale.protocol.ShaderType;
 import com.hypixel.hytale.server.core.asset.type.blocktype.config.BlockType;
 import com.hypixel.hytale.server.core.asset.type.fluid.Fluid;
 import com.hypixel.hytale.server.core.universe.world.World;
@@ -11,13 +13,18 @@ import com.hypixel.hytale.server.core.universe.world.chunk.heightmap.HeightmapCo
 import com.hypixel.hytale.server.core.universe.world.chunk.section.BlockSection;
 import com.hypixel.hytale.server.core.universe.world.chunk.section.FluidSection;
 import com.hypixel.hytale.server.core.universe.world.storage.ChunkStore;
+import dev.scyphoz.dappermap.integration.BetterMapIntegration;
 import dev.scyphoz.dappermap.util.DapperMapUtil;
-import java.awt.image.BufferedImage;
-import java.awt.image.DataBufferInt;
-import java.awt.image.DirectColorModel;
-import java.awt.image.Raster;
-import java.awt.image.WritableRaster;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * DapperMap's own cave map (the Cave Map setting). While a player is underground, the minimap
@@ -119,9 +126,9 @@ public final class DynamicCaveRenderer {
          * The cave map view for a player at (x, y, z), or null on the surface. {@code palette}:
          * use BetterMap's cave palette. World thread; a few component reads per call.
          */
-        public View update(World world, double x, double y, double z, DynamicMinimapSetting settings, boolean palette) {
-            int bx = (int) Math.floor(x), by = (int) Math.floor(y), bz = (int) Math.floor(z);
-            int reading = undergroundReading(world, bx, by, bz, this.underground);
+        public View update(World world, double x, double y, double z, DynamicMinimapSetting settings, boolean useBetterMapPalette) {
+            int blockX = (int) Math.floor(x), feetY = (int) Math.floor(y), blockZ = (int) Math.floor(z);
+            int reading = undergroundReading(world, blockX, feetY, blockZ, this.underground);
             // Unknown (chunk not ready): keep the current state.
             if (reading >= 0 && (reading == 1) != this.underground) {
                 if (++this.disagreements >= 2) {
@@ -138,9 +145,9 @@ public final class DynamicCaveRenderer {
             View previous = this.view;
             // The reference height follows the feet in steps, so uneven floors don't redraw constantly.
             int reference = previous != null && previous.world() == world
-                    && Math.abs(by - previous.referenceY()) < REFERENCE_STEP ? previous.referenceY()
-                    : Math.floorDiv(by, REFERENCE_STEP) * REFERENCE_STEP;
-            this.view = viewFor(world, reference, settings, palette);
+                    && Math.abs(feetY - previous.referenceY()) < REFERENCE_STEP ? previous.referenceY()
+                    : Math.floorDiv(feetY, REFERENCE_STEP) * REFERENCE_STEP;
+            this.view = viewFor(world, reference, settings, useBetterMapPalette);
             return this.view;
         }
 
@@ -164,9 +171,9 @@ public final class DynamicCaveRenderer {
      * (times 1.42 for a square map that turns, whose corners reach further), plus a margin of
      * a third of the zoom (16 to 48 blocks) so the map can pan a little before it is redrawn.
      */
-    static View viewFor(World world, int referenceY, DynamicMinimapSetting settings, boolean palette) {
+    static View viewFor(World world, int referenceY, DynamicMinimapSetting settings, boolean useBetterMapPalette) {
         int zoom = Math.max(DynamicMinimapSetting.ZOOM_MIN, settings.zoomBlocks);
-        boolean rotating = settings.rotationMode == DynamicMinimapSetting.ROTATION_PLAYER_UP;
+        boolean rotating = settings.isPlayerUp();
         double visible = settings.isCircle() || !rotating ? zoom : zoom * 1.42D;
         int margin = DapperMapUtil.clamp(zoom / 3, 16, 48);
         int extent = (int) Math.ceil(visible) + margin;
@@ -174,7 +181,7 @@ public final class DynamicCaveRenderer {
         double worldSize = DynamicMinimapRenderer.bufferPixels(settings) / DynamicMinimapRenderer.pixelsPerBlock(settings);
         double texturePerBlock = DynamicMinimapRenderer.textureBufferPixels(settings) / Math.max(1.0D, worldSize);
         int step = texturePerBlock >= 0.75D ? 1 : texturePerBlock >= 0.375D ? 2 : 4;
-        return new View(world, referenceY, extent, margin, settings.isCircle() || rotating, palette, step);
+        return new View(world, referenceY, extent, margin, settings.isCircle() || rotating, useBetterMapPalette, step);
     }
 
     // ---------------------------------------------------------------------------------
@@ -203,42 +210,42 @@ public final class DynamicCaveRenderer {
      * The area's heights barely change as the player moves, so readings are steady in caverns,
      * dungeons and basements alike. 25 heightmap reads (no block reads), every 500 ms at most.
      */
-    static int undergroundReading(World world, int bx, int by, int bz, boolean wasUnderground) {
+    static int undergroundReading(World world, int blockX, int feetY, int blockZ, boolean wasUnderground) {
         if (world == null) return -1;
         try {
             ChunkStore chunks = world.getChunkStore();
-            int head = by + 1;
+            int head = feetY + 1;
             // The player's own column: nothing above the head means open sky.
-            int own = heightAt(chunks, bx, bz);
-            if (own == HeightmapColumn.NO_HEIGHT) return -1;
-            if (own <= head) return 0;
+            int playerColumnHeight = heightAt(chunks, blockX, blockZ);
+            if (playerColumnHeight == HeightmapColumn.NO_HEIGHT) return -1;
+            if (playerColumnHeight <= head) return 0;
             // Heights of the sample grid (the player's column included), unloaded columns skipped.
             int[] heights = new int[GROUND_GRID * GROUND_GRID];
             int count = 0, half = GROUND_GRID / 2;
-            for (int gz = -half; gz <= half; gz++) {
-                for (int gx = -half; gx <= half; gx++) {
-                    int height = gx == 0 && gz == 0 ? own : heightAt(chunks, bx + gx * GROUND_SPACING, bz + gz * GROUND_SPACING);
+            for (int gridZ = -half; gridZ <= half; gridZ++) {
+                for (int gridX = -half; gridX <= half; gridX++) {
+                    int height = gridX == 0 && gridZ == 0 ? playerColumnHeight : heightAt(chunks, blockX + gridX * GROUND_SPACING, blockZ + gridZ * GROUND_SPACING);
                     if (height != HeightmapColumn.NO_HEIGHT) heights[count++] = height;
                 }
             }
             if (count < GROUND_MIN_SAMPLES) return -1;
-            java.util.Arrays.sort(heights, 0, count);
+            Arrays.sort(heights, 0, count);
             int ground = heights[count / 4]; // Lower quarter: the ground, not canopies or roofs.
             int depth = ground - head;
-            int enter = caveDepth;
+            int startDepth = caveDepth;
             // On at the start depth, off once 4 blocks shallower (no flicker at the line).
-            return depth >= (wasUnderground ? Math.max(1, enter - 4) : enter) ? 1 : 0;
+            return depth >= (wasUnderground ? Math.max(1, startDepth - 4) : startDepth) ? 1 : 0;
         } catch (RuntimeException | LinkageError unavailable) {
             return -1;
         }
     }
 
     /** Hytale's heightmap height of a block column (its highest block), or NO_HEIGHT when not loaded. */
-    private static int heightAt(ChunkStore chunks, int bx, int bz) {
-        Ref<ChunkStore> chunk = chunks.getChunkReference(ChunkUtil.indexChunk(bx >> 5, bz >> 5));
+    private static int heightAt(ChunkStore chunks, int blockX, int blockZ) {
+        Ref<ChunkStore> chunk = chunks.getChunkReference(ChunkUtil.indexChunkFromBlock(blockX, blockZ));
         if (chunk == null || !chunk.isValid()) return HeightmapColumn.NO_HEIGHT;
         HeightmapColumn heightmap = chunk.getStore().getComponentConcurrent(chunk, HeightmapColumn.getComponentType());
-        return heightmap == null ? HeightmapColumn.NO_HEIGHT : heightmap.getHeight(bx & 31, bz & 31);
+        return heightmap == null ? HeightmapColumn.NO_HEIGHT : heightmap.getHeight(blockX & 31, blockZ & 31);
     }
 
     /** Sets the Cave Map start depth (server config CaveMapDepth); takes effect on the next check. */
@@ -251,10 +258,11 @@ public final class DynamicCaveRenderer {
     // ---------------------------------------------------------------------------------
 
     /**
-     * One chunk's cave image: pixels (also backing {@code image}), content hash, the sections it
-     * read, when it was built, and whether fluid was in reach (only those images also expire).
+     * One chunk's cave image: {@code size} x {@code size} ARGB pixels (never changed once built),
+     * content hash, the sections it read, when it was built, and whether fluid was in reach (only
+     * those images also expire).
      */
-    public record Tile(BufferedImage image, long hash, long signature, long builtMs, boolean fluid) { }
+    public record Tile(int[] pixels, int size, long hash, long signature, long builtMs, boolean fluid) { }
 
     /** Tiles are shared by every player at the same reference height, palette and step. */
     private record TileKey(long chunk, int referenceY, boolean palette, int step) { }
@@ -264,8 +272,8 @@ public final class DynamicCaveRenderer {
      * world, so a render still running can store a tile after {@link #clearWorld}. A strong key
      * would then keep the removed world in memory.
      */
-    private static final java.util.Map<World, java.util.Map<TileKey, Tile>> TILES =
-            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private static final Map<World, Map<TileKey, Tile>> TILES =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     /**
      * The cave image of chunk (chunkX, chunkZ) for a view, or null when the chunk isn't loaded. A cached
@@ -280,8 +288,8 @@ public final class DynamicCaveRenderer {
             if (chunk == null || !chunk.isValid()) return null;
             int reference = view.referenceY();
             // Sections the scan window touches (feet search plus the two blocks of headroom).
-            int firstSection = Math.max(0, (reference - SCAN_DOWN - 1) >> 5);
-            int lastSection = Math.min(SECTIONS - 1, (reference + SCAN_UP + 2) >> 5);
+            int firstSection = Math.max(0, ChunkUtil.indexSection(reference - SCAN_DOWN - 1));
+            int lastSection = Math.min(SECTIONS - 1, ChunkUtil.indexSection(reference + SCAN_UP + 2));
             BlockSection[] blocks = new BlockSection[SECTIONS];
             FluidSection[] fluids = new FluidSection[SECTIONS];
             // One set of block data for the whole image, even if assets reload while it is built.
@@ -289,25 +297,25 @@ public final class DynamicCaveRenderer {
             // Signature: the block data used, which section objects were read and their change counters.
             long signature = tables.generation;
             boolean fluid = false;
-            for (int sy = firstSection; sy <= lastSection; sy++) {
-                Ref<ChunkStore> section = chunks.getChunkSectionReference(chunkX, sy, chunkZ);
+            for (int sectionY = firstSection; sectionY <= lastSection; sectionY++) {
+                Ref<ChunkStore> section = chunks.getChunkSectionReference(chunkX, sectionY, chunkZ);
                 if (section == null || !section.isValid()) { signature = signature * 31L + 7L; continue; }
                 Store<ChunkStore> store = section.getStore();
                 BlockSection blockSection = store.getComponentConcurrent(section, BlockSection.getComponentType());
                 FluidSection fluidSection = store.getComponentConcurrent(section, FluidSection.getComponentType());
-                blocks[sy] = blockSection;
-                fluids[sy] = fluidSection != null && !fluidSection.isEmpty() ? fluidSection : null;
-                fluid |= fluids[sy] != null;
+                blocks[sectionY] = blockSection;
+                fluids[sectionY] = fluidSection != null && !fluidSection.isEmpty() ? fluidSection : null;
+                fluid |= fluids[sectionY] != null;
                 signature = signature * 31L + System.identityHashCode(blockSection);
                 // Every block change raises the local counter. The global counter also rises for light
                 // changes, in all nine chunks around an edit, and light isn't drawn: it is left out.
                 if (blockSection != null) signature = signature * 31L + (blockSection.getLocalChangeCounter() & 0xFFFFL);
-                signature = signature * 31L + System.identityHashCode(fluids[sy]);
+                signature = signature * 31L + System.identityHashCode(fluids[sectionY]);
             }
             TileKey key = new TileKey(ChunkUtil.indexChunk(chunkX, chunkZ), reference,
                     view.betterMapPalette(), view.step());
             long now = System.currentTimeMillis();
-            java.util.Map<TileKey, Tile> worldTiles =
+            Map<TileKey, Tile> worldTiles =
                     TILES.computeIfAbsent(view.world(), ignored -> DapperMapUtil.lruMap(TILE_CACHE_LIMIT, true));
             cached = worldTiles.get(key);
             // Unchanged sections: reuse (images with fluid also expire, as fluids flow without a counter).
@@ -315,7 +323,7 @@ public final class DynamicCaveRenderer {
                     && (!cached.fluid() || now - cached.builtMs() < TILE_MAX_AGE_MS)) return cached;
             BlockChunk tints = chunk.getStore().getComponentConcurrent(chunk, BlockChunk.getComponentType());
             int[] palette = view.betterMapPalette()
-                    ? dev.scyphoz.dappermap.integration.BetterMapIntegration.cavePalette() : null;
+                    ? BetterMapIntegration.cavePalette() : null;
             Tile built = build(tables, blocks, fluids, tints, reference, view.step(), palette, signature, now, fluid);
             worldTiles.put(key, built);
             return built;
@@ -352,63 +360,63 @@ public final class DynamicCaveRenderer {
         int size = ChunkUtil.SIZE / step;
         int[] argb = new int[size * size];
         // Standing height per pixel (Integer.MIN_VALUE = no floor), for the relief shading.
-        int[] stand = new int[size * size];
+        int[] standingY = new int[size * size];
         // The scan window (one block more below and above) as bits: bit 0 is height `low`. Each
         // column's solid blocks are one number, so its floor is found with a few bit operations.
-        int low = reference - SCAN_DOWN - 1, windowBlocks = SCAN_DOWN + SCAN_UP + 3;
+        int windowBottomY = reference - SCAN_DOWN - 1, windowBlocks = SCAN_DOWN + SCAN_UP + 3;
         long window = (1L << windowBlocks) - 1L;
         // Below the world counts as solid and above it as open; both are known.
-        long belowWorld = low < 0 ? (1L << Math.min(windowBlocks, -low)) - 1L : 0L;
-        long known = belowWorld | (low + windowBlocks > WORLD_HEIGHT ? window & (-1L << Math.max(0, WORLD_HEIGHT - low)) : 0L);
+        long belowWorld = windowBottomY < 0 ? (1L << Math.min(windowBlocks, -windowBottomY)) - 1L : 0L;
+        long known = belowWorld | (windowBottomY + windowBlocks > WORLD_HEIGHT ? window & (-1L << Math.max(0, WORLD_HEIGHT - windowBottomY)) : 0L);
         // Solid blocks of the loaded sections in the window (two at most: it is under 32 blocks high).
-        int firstSection = Math.max(0, low >> 5), lastSection = Math.min(SECTIONS - 1, (low + windowBlocks - 1) >> 5);
+        int firstSection = Math.max(0, ChunkUtil.indexSection(windowBottomY)), lastSection = Math.min(SECTIONS - 1, ChunkUtil.indexSection(windowBottomY + windowBlocks - 1));
         int[] lowerSolid = null, upperSolid = null;
         int lowerShift = 0, upperShift = 0;
         for (int sectionY = firstSection; sectionY <= lastSection; sectionY++) {
             if (blocks[sectionY] == null) continue; // Not loaded: its bits stay unknown.
-            int shift = (sectionY << 5) - low; // Window bit of the section's lowest block (negative: below the window).
+            int shift = (sectionY << 5) - windowBottomY; // Window bit of the section's lowest block (negative: below the window).
             known |= shiftBits(0xFFFFFFFFL, shift) & window;
             int[] solid = solidColumns(tables, blocks[sectionY], Math.max(0, -shift), Math.min(31, windowBlocks - 1 - shift), step);
             if (lowerSolid == null) { lowerSolid = solid; lowerShift = shift; }
             else { upperSolid = solid; upperShift = shift; }
         }
-        int referenceBit = reference - low;
-        for (int pz = 0; pz < size; pz++) {
-            for (int px = 0; px < size; px++) {
-                int lx = px * step, lz = pz * step, i = pz * size + px;
+        int referenceBit = reference - windowBottomY;
+        for (int pixelZ = 0; pixelZ < size; pixelZ++) {
+            for (int pixelX = 0; pixelX < size; pixelX++) {
+                int localX = pixelX * step, localZ = pixelZ * step, i = pixelZ * size + pixelX;
                 long solid = belowWorld;
                 if (lowerSolid != null) solid |= shiftBits(lowerSolid[i] & 0xFFFFFFFFL, lowerShift);
                 if (upperSolid != null) solid |= shiftBits(upperSolid[i] & 0xFFFFFFFFL, upperShift);
                 solid &= window;
                 int standingBit = nearestStanding(solid, known & ~solid, referenceBit);
-                int feet = standingBit < 0 ? Integer.MIN_VALUE : low + standingBit;
-                stand[i] = feet;
+                int feet = standingBit < 0 ? Integer.MIN_VALUE : windowBottomY + standingBit;
+                standingY[i] = feet;
                 if (feet == Integer.MIN_VALUE) {
                     argb[i] = rockOrOpen(solid, known, referenceBit, palette);
                     continue;
                 }
-                int floorBlock = blockAt(blocks, lx, feet - 1, lz);
+                int floorBlock = blockAt(blocks, localX, feet - 1, localZ);
                 int colour;
                 int difference = feet - reference;
                 if (palette != null) {
                     // BetterMap palette: floor above, level with, or below the player.
-                    colour = difference >= 3 ? palette[P_FLOOR_HIGH] : difference <= -3 ? palette[P_FLOOR_LOW] : palette[P_FLOOR_MID];
+                    colour = difference >= 3 ? palette[PALETTE_FLOOR_HIGH] : difference <= -3 ? palette[PALETTE_FLOOR_LOW] : palette[PALETTE_FLOOR_MID];
                 } else {
                     // Hytale block colour, brighter above the player and darker below.
-                    colour = shade(blockColour(tables, floorBlock, tints, lx, lz),
+                    colour = shade(blockColour(tables, floorBlock, tints, localX, localZ),
                             DapperMapUtil.clamp(100 + difference * 5, 50, 130) / 100.0F);
                 }
                 // Relief: a floor below its west or north neighbour is shaded, one above it lit.
-                int west = px > 0 ? stand[i - 1] : Integer.MIN_VALUE, north = pz > 0 ? stand[i - size] : Integer.MIN_VALUE;
+                int west = pixelX > 0 ? standingY[i - 1] : Integer.MIN_VALUE, north = pixelZ > 0 ? standingY[i - size] : Integer.MIN_VALUE;
                 float relief = 1.0F;
                 if (west != Integer.MIN_VALUE) relief *= west > feet ? 0.86F : west < feet ? 1.08F : 1.0F;
                 if (north != Integer.MIN_VALUE) relief *= north > feet ? 0.9F : north < feet ? 1.05F : 1.0F;
                 if (relief != 1.0F) colour = shade(colour, relief);
                 // Water or lava over the floor: tint with the fluid, more for deeper fluid.
-                int fluidId = fluidAt(fluids, lx, feet, lz);
+                int fluidId = fluidAt(fluids, localX, feet, localZ);
                 if (fluidId != 0) {
                     int depth = 1;
-                    while (depth < 6 && fluidAt(fluids, lx, feet + depth, lz) == fluidId) depth++;
+                    while (depth < 6 && fluidAt(fluids, localX, feet + depth, localZ) == fluidId) depth++;
                     colour = fluidColour(tables, colour, fluidId, depth, palette);
                 }
                 argb[i] = colour;
@@ -417,15 +425,7 @@ public final class DynamicCaveRenderer {
         // FNV-1a over the pixels: what the probe compares to spot a changed chunk.
         long hash = DapperMapUtil.FNV64_OFFSET;
         for (int pixel : argb) hash = (hash ^ pixel) * 0x100000001B3L;
-        return new Tile(image(argb, size), hash == 0L ? 1L : hash, signature, now, fluid);
-    }
-
-    /** An ARGB image backed directly by {@code argb} (no copy). */
-    private static BufferedImage image(int[] argb, int size) {
-        DirectColorModel model = (DirectColorModel) java.awt.image.ColorModel.getRGBdefault();
-        WritableRaster raster = Raster.createPackedRaster(new DataBufferInt(argb, argb.length), size, size, size,
-                model.getMasks(), null);
-        return new BufferedImage(model, raster, false, null);
+        return new Tile(argb, size, hash == 0L ? 1L : hash, signature, now, fluid);
     }
 
     /** {@code bits} moved up by {@code shift}, or down when it is negative (within 64 either way). */
@@ -453,7 +453,7 @@ public final class DynamicCaveRenderer {
     private static int rockOrOpen(long solid, long known, int reference, int[] palette) {
         if ((known >>> reference & 3L) == 0L) return 0; // Not loaded: left empty.
         boolean rock = (solid >>> reference & 3L) != 0L;
-        if (palette != null) return rock ? palette[P_WALL] : palette[P_OPEN];
+        if (palette != null) return rock ? palette[PALETTE_WALL] : palette[PALETTE_OPEN];
         return rock ? ROCK : OPEN;
     }
 
@@ -486,17 +486,17 @@ public final class DynamicCaveRenderer {
     }
 
     /** Block id at a local position, or -1 when its section isn't loaded. */
-    private static int blockAt(BlockSection[] blocks, int lx, int y, int lz) {
+    private static int blockAt(BlockSection[] blocks, int localX, int y, int localZ) {
         if (y < 0 || y >= WORLD_HEIGHT) return -1;
-        BlockSection section = blocks[y >> 5];
-        return section == null ? -1 : section.get(lx, y & 31, lz);
+        BlockSection section = blocks[ChunkUtil.indexSection(y)];
+        return section == null ? -1 : section.get(localX, y & 31, localZ);
     }
 
     /** Fluid id at a local position (0 = none or unknown). */
-    private static int fluidAt(FluidSection[] fluids, int lx, int y, int lz) {
+    private static int fluidAt(FluidSection[] fluids, int localX, int y, int localZ) {
         if (y < 0 || y >= WORLD_HEIGHT) return 0;
-        FluidSection section = fluids[y >> 5];
-        return section == null ? 0 : section.getFluidId(lx, y & 31, lz);
+        FluidSection section = fluids[ChunkUtil.indexSection(y)];
+        return section == null ? 0 : section.getFluidId(localX, y & 31, localZ);
     }
 
     // ---------------------------------------------------------------------------------
@@ -510,7 +510,7 @@ public final class DynamicCaveRenderer {
      * The tables are shared between render threads: two filling one at once only repeat a lookup.
      */
     private static final class AssetTables {
-        private static final java.util.concurrent.atomic.AtomicLong GENERATIONS = new java.util.concurrent.atomic.AtomicLong();
+        private static final AtomicLong GENERATIONS = new AtomicLong();
         /** Different for every set of tables. */
         final long generation = GENERATIONS.incrementAndGet();
         /** Hytale's block class flags by block id, stored +1 (0 = not looked up yet). */
@@ -542,7 +542,7 @@ public final class DynamicCaveRenderer {
             flags = 0;
         }
         if (block < 1 << 16) { // Ids are small; grow the table on demand.
-            if (block >= classes.length) classes = java.util.Arrays.copyOf(classes, Math.max(block + 1, classes.length * 2));
+            if (block >= classes.length) classes = Arrays.copyOf(classes, Math.max(block + 1, classes.length * 2));
             classes[block] = flags + 1;
             tables.blockClasses = classes;
         }
@@ -553,7 +553,7 @@ public final class DynamicCaveRenderer {
     private static final int TINTED = 1;
 
     /** A block's map colour, as Hytale's surface map colours it (biome tint included where it applies). */
-    private static int blockColour(AssetTables tables, int block, BlockChunk tints, int lx, int lz) {
+    private static int blockColour(AssetTables tables, int block, BlockChunk tints, int localX, int localZ) {
         if (block <= 0) return FALLBACK_BLOCK;
         int[] colours = tables.blockColours;
         int known = block < colours.length ? colours[block] : 0;
@@ -570,7 +570,7 @@ public final class DynamicCaveRenderer {
             }
             known = tinted ? TINTED : colourOf(block, 0, type);
             if (block < 1 << 16) {
-                if (block >= colours.length) colours = java.util.Arrays.copyOf(colours, Math.max(block + 1, colours.length * 2));
+                if (block >= colours.length) colours = Arrays.copyOf(colours, Math.max(block + 1, colours.length * 2));
                 colours[block] = known;
                 tables.blockColours = colours;
             }
@@ -578,7 +578,7 @@ public final class DynamicCaveRenderer {
         }
         int tint = 0;
         try {
-            if (tints != null) tint = tints.getTint(lx, lz);
+            if (tints != null) tint = tints.getTint(localX, localZ);
         } catch (RuntimeException | LinkageError ignored) {
             // No tint data: the untinted colour.
         }
@@ -602,13 +602,13 @@ public final class DynamicCaveRenderer {
 
     // Hytale's own map colour function (ImageBuilder.getBlockColor, package-private), for exact
     // surface-map colours. Looked up once; the particle colour is the fallback if it moves.
-    private static final java.lang.reflect.Method GET_BLOCK_COLOR;
-    private static final java.lang.reflect.Constructor<?> NEW_COLOR;
-    private static final java.lang.reflect.Field COLOR_R, COLOR_G, COLOR_B;
+    private static final Method GET_BLOCK_COLOR;
+    private static final Constructor<?> NEW_COLOR;
+    private static final Field COLOR_R, COLOR_G, COLOR_B;
     static {
-        java.lang.reflect.Method method = null;
-        java.lang.reflect.Constructor<?> constructor = null;
-        java.lang.reflect.Field r = null, g = null, b = null;
+        Method method = null;
+        Constructor<?> constructor = null;
+        Field r = null, g = null, b = null;
         try {
             Class<?> builder = Class.forName("com.hypixel.hytale.server.core.universe.world.worldmap.provider.chunk.ImageBuilder");
             Class<?> color = Class.forName(builder.getName() + "$Color");
@@ -645,9 +645,9 @@ public final class DynamicCaveRenderer {
     /** A block type's particle colour (grey when it has none). */
     private static int particleColour(BlockType type) {
         try {
-            com.hypixel.hytale.protocol.Color colour = type == null ? null : type.getParticleColor();
+            Color colour = type == null ? null : type.getParticleColor();
             if (colour == null) return FALLBACK_BLOCK;
-            return 0xFF000000 | (colour.red & 0xFF) << 16 | (colour.green & 0xFF) << 8 | (colour.blue & 0xFF);
+            return 0xFF000000 | DapperMapUtil.rgb(colour);
         } catch (RuntimeException | LinkageError unavailable) {
             return FALLBACK_BLOCK;
         }
@@ -660,19 +660,20 @@ public final class DynamicCaveRenderer {
     private static int fluidColour(AssetTables tables, int floor, int fluidId, int depth, int[] palette) {
         int[] fluid = tables.fluidColours.computeIfAbsent(fluidId, DynamicCaveRenderer::lookupFluid);
         boolean lava = fluid[1] == 1;
-        if (palette != null) return lava ? palette[P_LAVA] : depth <= 2 ? palette[P_WATER_SHALLOW] : palette[P_WATER_DEEP];
+        if (palette != null) return lava ? palette[PALETTE_LAVA] : depth <= 2 ? palette[PALETTE_WATER_SHALLOW] : palette[PALETTE_WATER_DEEP];
         if (lava) return fluid[0]; // Lava hides the floor.
         return mix(floor, fluid[0], Math.min(0.85F, 0.45F + 0.07F * depth));
     }
 
+    /** Reads a fluid's colour from Hytale's assets, with water blue or lava orange when it has none. */
     private static int[] lookupFluid(int fluidId) {
         try {
             Fluid fluid = Fluid.getAssetMap().getAsset(fluidId);
             if (fluid == null) return new int[]{0xFF3A6EA5, 0};
-            boolean lava = fluid.hasEffect(com.hypixel.hytale.protocol.ShaderType.Lava);
-            com.hypixel.hytale.protocol.Color colour = fluid.getParticleColor();
+            boolean lava = fluid.hasEffect(ShaderType.Lava);
+            Color colour = fluid.getParticleColor();
             int argb = colour == null ? (lava ? 0xFFE0661A : 0xFF3A6EA5)
-                    : 0xFF000000 | (colour.red & 0xFF) << 16 | (colour.green & 0xFF) << 8 | (colour.blue & 0xFF);
+                    : 0xFF000000 | DapperMapUtil.rgb(colour);
             return new int[]{argb, lava ? 1 : 0};
         } catch (RuntimeException | LinkageError unavailable) {
             return new int[]{0xFF3A6EA5, 0};
@@ -697,6 +698,6 @@ public final class DynamicCaveRenderer {
     }
 
     /** Indexes into BetterMapIntegration.cavePalette(). */
-    public static final int P_FLOOR_HIGH = 0, P_FLOOR_MID = 1, P_FLOOR_LOW = 2, P_WALL = 3, P_OPEN = 4,
-            P_LAVA = 5, P_WATER_SHALLOW = 6, P_WATER_DEEP = 7, PALETTE_SIZE = 8;
+    public static final int PALETTE_FLOOR_HIGH = 0, PALETTE_FLOOR_MID = 1, PALETTE_FLOOR_LOW = 2, PALETTE_WALL = 3, PALETTE_OPEN = 4,
+            PALETTE_LAVA = 5, PALETTE_WATER_SHALLOW = 6, PALETTE_WATER_DEEP = 7;
 }

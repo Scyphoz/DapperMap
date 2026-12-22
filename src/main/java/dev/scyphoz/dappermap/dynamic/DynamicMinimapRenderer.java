@@ -6,24 +6,45 @@ import com.hypixel.hytale.server.core.universe.world.World;
 import com.hypixel.hytale.server.core.universe.world.chunk.palette.BitFieldArr;
 import com.hypixel.hytale.server.core.universe.world.storage.ChunkStore;
 import com.hypixel.hytale.server.core.universe.world.worldmap.WorldMapManager;
+import dev.scyphoz.dappermap.config.DapperMapConfig;
+import dev.scyphoz.dappermap.integration.NativeWorldMapIntegration;
+import dev.scyphoz.dappermap.service.DapperMapServerLoad;
+import dev.scyphoz.dappermap.util.DapperMapUtil;
+
 import java.awt.BasicStroke;
 import java.awt.Color;
-import static dev.scyphoz.dappermap.dynamic.DynamicMinimapColours.Key.*;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
+import java.awt.Shape;
 import java.awt.geom.AffineTransform;
 import java.awt.geom.Ellipse2D;
+import java.awt.geom.Line2D;
 import java.awt.geom.Path2D;
 import java.awt.geom.RoundRectangle2D;
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBuffer;
+import java.awt.image.DataBufferByte;
 import java.awt.image.ImageObserver;
-import java.awt.Shape;
+import java.awt.image.IndexColorModel;
+import java.awt.image.Raster;
+import java.lang.ref.WeakReference;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.WeakHashMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.DoubleUnaryOperator;
 import java.util.function.LongPredicate;
 
-import dev.scyphoz.dappermap.service.DapperMapServerLoad;
-import dev.scyphoz.dappermap.util.DapperMapUtil;
+import static dev.scyphoz.dappermap.dynamic.DynamicMinimapColours.Key.*;
 import static dev.scyphoz.dappermap.util.DapperMapUtil.argbPixels;
 import static dev.scyphoz.dappermap.util.DapperMapUtil.backingArgb;
 
@@ -31,7 +52,6 @@ import static dev.scyphoz.dappermap.util.DapperMapUtil.backingArgb;
 public final class DynamicMinimapRenderer {
     // Fixed visual colours that are intentionally not part of the player palette.
     private static final Color FIXED_MAP_BACKGROUND = new Color(0x0A1218);
-    private static final Color FIXED_FRAME_SHADOW = new Color(0x03080C);
     private static final Color FIXED_MARKER_OUTLINE = new Color(0x000000);
     /** Map background behind terrain chunks (also fills rotated corners). */
     private static final Color MAP_BACKGROUND_FILL = withAlpha(FIXED_MAP_BACKGROUND, 235);
@@ -68,7 +88,7 @@ public final class DynamicMinimapRenderer {
      * remain presentation-only and never alter zoom/world coverage.
      */
     public static double pixelsPerBlock(DynamicMinimapSetting settings) {
-        return (double)settings.sizePixels / ((double)2.0F * (double)Math.max(DynamicMinimapSetting.ZOOM_MIN, settings.zoomBlocks));
+        return (double)settings.sizePixels / (2.0D * (double)Math.max(DynamicMinimapSetting.ZOOM_MIN, settings.zoomBlocks));
     }
 
     public static int panMarginPixels(DynamicMinimapSetting settings) {
@@ -91,18 +111,19 @@ public final class DynamicMinimapRenderer {
         int pixels = (int)Math.round((double)bufferPixels(settings) * textureScale(settings));
         // Rotation already delivers at most 512 pixels. Stitch directly at that
         // resolution instead of creating and downsampling up to a 2048px PNG.
-        if (settings.rotationMode == 1) pixels = Math.min(512, pixels);
+        if (settings.isPlayerUp()) pixels = Math.min(512, pixels);
         return Math.max(2, (pixels & 1) == 0 ? pixels : pixels + 1);
     }
 
     public static double bufferOriginWorld(double center, DynamicMinimapSetting settings) {
-        return center - (double)bufferPixels(settings) / (double)2.0F / pixelsPerBlock(settings);
+        return center - (double)bufferPixels(settings) / 2.0D / pixelsPerBlock(settings);
     }
 
     /**
-     * Stitches the world-map chunk images around (centerX, centerZ) into one terrain buffer.
-     * The per-chunk hashes of exactly the images drawn are taken in the same pass (it used to be
-     * a second pass over every chunk after rendering). {@code encodePng} false skips the PNG for
+     * Stitches the world-map chunk images around (centerX, centerZ) into one terrain buffer
+     * (see {@link ChunkStitcher}: every pixel keeps one of the map's own colours).
+     * The per-chunk hashes of exactly the images drawn are taken in the same pass.
+     * {@code encodePng} false skips the PNG for
      * player-up maps, whose rotation source works from the image and encodes north-up lazily.
      * {@code chunkLoaded} (see {@link #loadedChunkFilter}; null = no gating) keeps image requests
      * to loaded world chunks: an unloaded chunk only uses an image already in memory, so a render
@@ -122,9 +143,9 @@ public final class DynamicMinimapRenderer {
         double originX = bufferOriginWorld(centerX, settings);
         double originZ = bufferOriginWorld(centerZ, settings);
         BufferedImage terrain = new BufferedImage(textureBuffer, textureBuffer, BufferedImage.TYPE_INT_ARGB);
-        Graphics2D graphics = terrain.createGraphics();
-        graphics.setColor(MAP_BACKGROUND_FILL);
-        graphics.fillRect(0, 0, textureBuffer, textureBuffer);
+        // Pixels are written straight into the image's own array (a new ARGB image always has one).
+        int[] terrainPixels = backingArgb(terrain);
+        Arrays.fill(terrainPixels, MAP_BACKGROUND_FILL.getRGB());
         int present = 0;
         int total = 0;
         int unloaded = 0;
@@ -137,11 +158,11 @@ public final class DynamicMinimapRenderer {
             // Per-chunk hashes in grid order (0 = missing), the layout terrainChunkHashes returns.
             chunkHashes = new long[range.width() * range.height()];
 
-            java.util.List<int[]> chunks = new java.util.ArrayList<>(chunkHashes.length);
+            List<int[]> chunks = new ArrayList<>(chunkHashes.length);
             for (int z = range.minZ(); z <= range.maxZ(); ++z)
                 for (int x = range.minX(); x <= range.maxX(); ++x) chunks.add(new int[]{x, z});
             // Nearest chunks first, so the async request budget goes to what the player sees.
-            chunks.sort(java.util.Comparator.comparingDouble(chunk -> {
+            chunks.sort(Comparator.comparingDouble(chunk -> {
                 double dx = (chunk[0] + 0.5) * CHUNK_SIZE - centerX;
                 double dz = (chunk[1] + 0.5) * CHUNK_SIZE - centerZ;
                 return dx * dx + dz * dz;
@@ -155,11 +176,7 @@ public final class DynamicMinimapRenderer {
             // a dozen partial redraws (about 12 s) to fill. Requests for a chunk already queued
             // reuse Hytale's pending future, so repeats cost nothing. Ungated renders keep 16.
             int surfaceBudget = gated ? chunkHashes.length : 16;
-            // One scratch image for chunk pixels, decoded straight into its backing array and
-            // recreated only when a chunk has another size.
-            BufferedImage chunkImage = null;
-            int[] chunkArgb = null;
-            Object interpolation = null; // Current interpolation hint, set only when it changes.
+            ChunkStitcher stitcher = new ChunkStitcher(terrainPixels, textureBuffer, chunkPixels);
             // Surface renders only: last-drawn images, covering Hytale's rebuild of changed chunks.
             ConcurrentHashMap<Long, LastImage> lastImages = caveMap == null && worldMapManager != null
                     ? lastImagesFor(worldMapManager) : null;
@@ -169,6 +186,9 @@ public final class DynamicMinimapRenderer {
             long now = System.currentTimeMillis();
             for (int[] coordinate : chunks) {
                 int chunkX = coordinate[0], chunkZ = coordinate[1];
+                // Where the chunk's top-left corner lands in the terrain image.
+                int left = (int)Math.round((chunkX * (double)CHUNK_SIZE - originX) * texturePixelsPerBlock);
+                int top = (int)Math.round((chunkZ * (double)CHUNK_SIZE - originZ) * texturePixelsPerBlock);
                 ++total;
 
                 try {
@@ -179,13 +199,7 @@ public final class DynamicMinimapRenderer {
                                 ? DynamicCaveRenderer.tile(caveMap, chunkX, chunkZ) : null;
                         if (tile == null) { ++unloaded; continue; }
                         chunkHashes[range.indexOf(chunkX, chunkZ)] = tile.hash();
-                        if (interpolation != RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR) {
-                            interpolation = RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR;
-                            graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION, interpolation);
-                        }
-                        int drawX = (int)Math.round(((double)chunkX * (double)CHUNK_SIZE - originX) * texturePixelsPerBlock);
-                        int drawZ = (int)Math.round(((double)chunkZ * (double)CHUNK_SIZE - originZ) * texturePixelsPerBlock);
-                        graphics.drawImage(tile.image(), drawX, drawZ, chunkPixels, chunkPixels, (ImageObserver)null);
+                        stitcher.draw(tile.pixels(), tile.size(), tile.size(), left, top);
                         ++present;
                         continue;
                     }
@@ -215,34 +229,13 @@ public final class DynamicMinimapRenderer {
                     }
                     // Hash before drawing, so an image that fails to decode still counts as seen.
                     if (image != null) chunkHashes[range.indexOf(chunkX, chunkZ)] = presentHash(image);
-                    if (image != null && image.width > 0 && image.height > 0
-                            && (long)image.width * image.height <= Integer.MAX_VALUE) {
-                        if (chunkImage == null || chunkImage.getWidth() != image.width || chunkImage.getHeight() != image.height) {
-                            chunkImage = new BufferedImage(image.width, image.height, BufferedImage.TYPE_INT_ARGB);
-                            chunkArgb = backingArgb(chunkImage);
-                        }
-                        if (decodePixels(image, chunkArgb, chunkImage)) {
-                            int drawX = (int)Math.round(((double)chunkX * (double)CHUNK_SIZE - originX) * texturePixelsPerBlock);
-                            int drawZ = (int)Math.round(((double)chunkZ * (double)CHUNK_SIZE - originZ) * texturePixelsPerBlock);
-                            // Preserve detail when an image has more samples per chunk than pixels drawn.
-                            Object wanted = image.width > chunkPixels || image.height > chunkPixels
-                                    ? RenderingHints.VALUE_INTERPOLATION_BILINEAR
-                                    : RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR;
-                            if (wanted != interpolation) {
-                                graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION, wanted);
-                                interpolation = wanted;
-                            }
-                            graphics.drawImage(chunkImage, drawX, drawZ, chunkPixels, chunkPixels, (ImageObserver)null);
-                            ++present;
-                        }
-                    }
+                    if (image != null && stitcher.draw(image, left, top)) ++present;
                 } catch (Throwable ignored) {
                     // A chunk that cannot be read is left as background (and hashed as missing).
                 }
             }
         }
 
-        graphics.dispose();
         if (present == 0) return new Terrain(null, null, 0, total, unloaded, chunkHashes);
         return new Terrain(encodePng ? terrainPng(terrain) : null, terrain, present, total, unloaded, chunkHashes);
     }
@@ -279,7 +272,7 @@ public final class DynamicMinimapRenderer {
 
     /**
      * True when the probe found a chunk image that is new or different from the one shown.
-     * A chunk that disappeared (probe 0: unloaded, cave TTL, cap eviction) is never a change: the
+     * A chunk that disappeared (probe 0: unloaded, or dropped from a cache) is never a change: the
      * HUD still shows it correctly, and redrawing would only punch a hole. Nothing shown yet
      * ({@code shown} null) is a change only once some image exists; a different grid size always is.
      */
@@ -313,7 +306,7 @@ public final class DynamicMinimapRenderer {
     private static final int LAST_IMAGE_PRUNE_AT = 1_024;
     /** Hard cap per world; cleared when reached (it refills from the next renders). */
     private static final int LAST_IMAGE_MAX = 4_096;
-    private static final java.util.concurrent.atomic.AtomicLong LAST_IMAGE_PRUNED_MS = new java.util.concurrent.atomic.AtomicLong();
+    private static final AtomicLong LAST_IMAGE_PRUNED_MS = new AtomicLong();
 
     /** A chunk image last seen in Hytale's cache, and when (time updated in place: no allocation per render). */
     private static final class LastImage {
@@ -328,7 +321,7 @@ public final class DynamicMinimapRenderer {
      * memory is images Hytale dropped in the last few seconds.
      */
     private static final Map<WorldMapManager, ConcurrentHashMap<Long, LastImage>> LAST_IMAGES =
-            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     private static ConcurrentHashMap<Long, LastImage> lastImagesFor(WorldMapManager manager) {
         return LAST_IMAGES.computeIfAbsent(manager, ignored -> new ConcurrentHashMap<>());
@@ -357,8 +350,8 @@ public final class DynamicMinimapRenderer {
      * How long a loaded chunk whose image request settled with no image is left alone. Since
      * 0.8.0-pre.6 ImageBuilder gives up (null) when a neighbour column or section is missing and
      * no player's own map tracker is requesting that chunk, and a failed build completes
-     * exceptionally; either way WorldMapImageCache drops the entry, so every render used to start
-     * the same build again, and the missing chunk kept the 15 s warm-up retries running.
+     * exceptionally; either way WorldMapImageCache drops the entry, so without this pause every
+     * render would start the same build again and keep the 15 s warm-up retries running.
      */
     private static final long NO_IMAGE_RETRY_MS = LAST_IMAGE_TTL_MS; // 5 s: never outlasts the last-image cover.
     /** Marks a request whose result is not in yet (its callback is already attached). */
@@ -367,7 +360,7 @@ public final class DynamicMinimapRenderer {
     private static final int NO_IMAGE_PRUNE_AT = 2_048;
     /** Retry-after times per world map, shared by all players. Weakly keyed like LAST_IMAGES. */
     private static final Map<WorldMapManager, ConcurrentHashMap<Long, Long>> NO_IMAGE =
-            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     private static ConcurrentHashMap<Long, Long> noImageFor(WorldMapManager manager) {
         return NO_IMAGE.computeIfAbsent(manager, ignored -> new ConcurrentHashMap<>());
@@ -386,7 +379,7 @@ public final class DynamicMinimapRenderer {
      */
     private static MapImage requestImage(WorldMapManager manager, ConcurrentHashMap<Long, Long> noImage,
                                          long index, long now) {
-        java.util.concurrent.CompletableFuture<MapImage> future = manager.getImageAsync(index);
+        CompletableFuture<MapImage> future = manager.getImageAsync(index);
         if (future.isDone()) {
             MapImage image;
             // 0.8.0-pre.6: a failed image completes exceptionally (was null).
@@ -398,7 +391,7 @@ public final class DynamicMinimapRenderer {
             return image;
         }
         if (noImage != null) {
-            if (noImage.size() >= NO_IMAGE_PRUNE_AT) noImage.values().removeIf(at -> at != NO_IMAGE_PENDING && at <= now);
+            if (noImage.size() >= NO_IMAGE_PRUNE_AT) noImage.values().removeIf(retryAt -> retryAt != NO_IMAGE_PENDING && retryAt <= now);
             // Attach once per pending request: a second render finds PENDING and adds nothing.
             Long previous = noImage.put(index, NO_IMAGE_PENDING);
             if (previous == null || previous != NO_IMAGE_PENDING) {
@@ -453,6 +446,7 @@ public final class DynamicMinimapRenderer {
 
     /** World-map chunks covered by a terrain buffer centred on (centerX, centerZ). */
     private record ChunkRange(int minX, int minZ, int maxX, int maxZ) {
+        /** The chunks a terrain buffer centred on (centerX, centerZ) touches. */
         static ChunkRange of(double centerX, double centerZ, DynamicMinimapSetting settings) {
             double originX = bufferOriginWorld(centerX, settings);
             double originZ = bufferOriginWorld(centerZ, settings);
@@ -483,15 +477,15 @@ public final class DynamicMinimapRenderer {
         PixelHash cached = PIXEL_HASHES.get(key);
         if (cached != null && cached.image.get() == image) return cached.hash; // Same image object: no decode.
         long hash = pixelHash(image);
-        if (PIXEL_HASHES.size() >= PIXEL_HASH_CACHE_MAX) PIXEL_HASHES.clear(); // Bounded; refills from probes.
-        PIXEL_HASHES.put(key, new PixelHash(new java.lang.ref.WeakReference<>(image), hash));
+        // Bounded; refills from probes.
+        DapperMapUtil.putBounded(PIXEL_HASHES, key, new PixelHash(new WeakReference<>(image), hash), PIXEL_HASH_CACHE_MAX);
         return hash;
     }
 
     /** Cached pixel hash for one image object; weak, so cached entries never keep old images alive. */
-    private record PixelHash(java.lang.ref.WeakReference<MapImage> image, long hash) {}
+    private record PixelHash(WeakReference<MapImage> image, long hash) {}
     /** Pixel hashes by image identity (identity hash mixed with size). Shared by all players and worlds. */
-    private static final java.util.concurrent.ConcurrentHashMap<Long, PixelHash> PIXEL_HASHES = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, PixelHash> PIXEL_HASHES = new ConcurrentHashMap<>();
     /** About 3x a full-size HUD buffer for several players; clearing just costs one decode per image. */
     private static final int PIXEL_HASH_CACHE_MAX = 16_384;
 
@@ -522,6 +516,7 @@ public final class DynamicMinimapRenderer {
         return hash == 0L ? 1L : hash;
     }
 
+    /** The clip mask that gives the map its round or square outline. Drawn once per shape and resolution. */
     public static byte[] renderShapeMask(DynamicMinimapSetting settings) {
         String shape = settings.isCircle() ? "c" : "r";
         String key = shape + "@" + settings.textureResolution;
@@ -531,7 +526,7 @@ public final class DynamicMinimapRenderer {
         }
 
         int textureSize = Math.max(1, settings.textureResolution);
-        BufferedImage image = new BufferedImage(textureSize, textureSize, 2);
+        BufferedImage image = new BufferedImage(textureSize, textureSize, BufferedImage.TYPE_INT_ARGB);
         Graphics2D graphics = DapperMapUtil.antialiased(image);
         graphics.setColor(Color.WHITE);
 
@@ -685,8 +680,8 @@ public final class DynamicMinimapRenderer {
          * readout row. Insets clear the curved panel edge of a round map beside it. Empty when the
          * panel is hidden.
          */
-        public java.util.List<PanelLabel> panelLabels(DynamicMinimapSetting settings) {
-            java.util.List<PanelLabel> labels = new java.util.ArrayList<>(1 + 2 * READOUT_ROWS);
+        public List<PanelLabel> panelLabels(DynamicMinimapSetting settings) {
+            List<PanelLabel> labels = new ArrayList<>(1 + 2 * READOUT_ROWS);
             if (!settings.infoPanelShown()) return labels;
             int position = settings.infoPanelPosition;
             boolean curved = settings.isCircle() && this.side;
@@ -753,20 +748,21 @@ public final class DynamicMinimapRenderer {
         return image;
     }
 
-    private record OverlayLayout(int mapSize, int width, int height, int panelWidth, int panelHeight, int gap,
-                                 int shape, int position, int alignment, int flags, DynamicMinimapColours colours) {}
-    private record RowLayerKey(OverlayLayout layout, int row, String value) {}
-    private record FrameLayerKey(int mapSize, int width, int height, int mapX, int mapY,
-                                 int resolution, int shape, boolean panel, int angle, String colours, int markings) {}
+    /** Everything the Info Panel's image depends on ({@code rows}: one bit per readout, 16 for the panel itself). */
+    private record PanelKey(int mapSize, int width, int height, int panelWidth, int panelHeight, int gap,
+                            int shape, int position, int rows, DynamicMinimapColours colours) {}
+    /** Everything a compass ring or bezel image depends on. */
+    private record FrameLayerKey(int mapSize, int resolution, int shape, boolean panel, int angle, String colours, int markings) {}
     /** Room for every player-up compass frame (72 headings) of a couple of HUD set-ups, plus panel layers. */
     private static final PngCache OVERLAY_LAYERS = new PngCache(192, 6 * 1024 * 1024);
     /** Bound encoded-byte retention, with gradual eviction instead of cache-wide clearing. */
     static final class PngCache {
-        private final java.util.LinkedHashMap<Object, byte[]> entries = new java.util.LinkedHashMap<>(16, .75F, true);
+        private final LinkedHashMap<Object, byte[]> entries = new LinkedHashMap<>(16, .75F, true);
         private final int capacity, byteLimit;
         private int bytes;
         PngCache(int capacity, int byteLimit) { this.capacity = capacity; this.byteLimit = byteLimit; }
         synchronized byte[] get(Object key) { return entries.get(key); }
+        /** Adds an image, dropping the least recently used ones over the count or byte limit. */
         synchronized void put(Object key, byte[] value) {
             if (value == null || value.length > byteLimit) return;
             byte[] old = entries.put(key, value);
@@ -776,8 +772,6 @@ public final class DynamicMinimapRenderer {
                 bytes -= iterator.next().getValue().length; iterator.remove();
             }
         }
-        synchronized int bytes() { return bytes; }
-        synchronized int size() { return entries.size(); }
     }
 
 
@@ -798,15 +792,19 @@ public final class DynamicMinimapRenderer {
         return nativeHudParts(settings, mapSize, angle, true);
     }
 
+    /**
+     * The compass ring, panel and bezel images, from the cache or drawn now. With {@code
+     * cachedOnly}, null when any of them would have to be drawn.
+     */
     private static NativeHudParts nativeHudParts(DynamicMinimapSetting settings, int mapSize, double angle, boolean cachedOnly) {
         HudLayout layout = HudLayout.of(settings, mapSize);
-        int flags = (settings.infoPanelShown() ? 16 : 0) | (settings.showCoordinates ? 1 : 0)
+        int rows = (settings.infoPanelShown() ? 16 : 0) | (settings.showCoordinates ? 1 : 0)
                 | (settings.showCompass ? 2 : 0) | (settings.showClock ? 4 : 0) | (settings.showBiome ? 8 : 0)
                 | (settings.showLocalTime ? 32 : 0);
         // The live panel is text-free glass (headings and values are native client labels), so text
-        // alignment no longer changes its pixels: key it as 0 to share one cached panel per layout.
-        var key = new RowLayerKey(new OverlayLayout(mapSize, layout.width(), layout.height(), layout.panelWidth(), layout.panelHeight(), layout.gap(),
-                settings.shape, settings.infoPanelPosition, 0, flags, settings.colours), -2, "native");
+        // alignment isn't in the key.
+        var key = new PanelKey(mapSize, layout.width(), layout.height(), layout.panelWidth(), layout.panelHeight(), layout.gap(),
+                settings.shape, settings.infoPanelPosition, rows, settings.colours);
         byte[] panel = OVERLAY_LAYERS.get(key);
         if (panel == null) {
             if (cachedOnly) return null;
@@ -831,7 +829,7 @@ public final class DynamicMinimapRenderer {
     private static byte[] frameLayerPng(DynamicMinimapSetting settings, int size, double angle, boolean bezel,
                                         boolean cachedOnly) {
         // Heading -1 marks the bezel, which is the same at every heading.
-        var key = new FrameLayerKey(size, size, size, 0, 0, settings.textureResolution,
+        var key = new FrameLayerKey(size, settings.textureResolution,
                 settings.shape, settings.infoPanelShown(), bezel ? -1 : rotationBucket(angle), settings.colours.frameKey(),
                 bezel ? 0 : settings.compassMarkings()); // The bezel never shows compass markings.
         byte[] cached = OVERLAY_LAYERS.get(key);
@@ -839,7 +837,7 @@ public final class DynamicMinimapRenderer {
         try {
             // Draw from the frame image directly: encoding it as a PNG at texture resolution and
             // decoding it again (identical pixels) was the most expensive part of a new heading.
-            BufferedImage decoded = renderFrameImage(settings, angle, bezel, !bezel);
+            BufferedImage artwork = renderFrameImage(settings, angle, bezel, !bezel);
             BufferedImage image = new BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB);
             Graphics2D graphics = image.createGraphics();
             if (!settings.infoPanelShown())
@@ -848,7 +846,7 @@ public final class DynamicMinimapRenderer {
                 graphics.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
                 graphics.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
             }
-            graphics.drawImage(decoded, 0, 0, size, size, null);
+            graphics.drawImage(artwork, 0, 0, size, size, null);
             graphics.dispose();
             byte[] png = toPng(image);
             OVERLAY_LAYERS.put(key, png);
@@ -921,10 +919,10 @@ public final class DynamicMinimapRenderer {
     public record LiveSnapshot(byte[] terrain, int mapSize, int bufferSize, int panX, int panY,
                                double selfAngle, double frameAngle, String coords,
                                String compass, String clock, String biome, String localTime,
-                               java.util.List<PreviewMarker> markers, HudText text,
+                               List<PreviewMarker> markers, HudText text,
                                String playerKey, String playerHelmetKey) {
         /** The same HUD state with the session's markers and the viewer's head keys. */
-        public LiveSnapshot withMarkers(java.util.List<PreviewMarker> markers, String playerKey, String playerHelmetKey) {
+        public LiveSnapshot withMarkers(List<PreviewMarker> markers, String playerKey, String playerHelmetKey) {
             return new LiveSnapshot(this.terrain, this.mapSize, this.bufferSize, this.panX, this.panY, this.selfAngle,
                     this.frameAngle, this.coords, this.compass, this.clock, this.biome, this.localTime,
                     markers, this.text, playerKey, playerHelmetKey);
@@ -943,13 +941,14 @@ public final class DynamicMinimapRenderer {
                               double fontSize, String colour, boolean bold, double letterSpacing, int alignment) { }
 
     /** The preview image plus the native labels drawn over it. */
-    public record SettingsPreview(byte[] png, java.util.List<PreviewText> texts) { }
+    public record SettingsPreview(byte[] png, List<PreviewText> texts) { }
 
+    /** The settings page's preview image and its text labels. Render pool only. */
     public static SettingsPreview renderSettingsPreview(DynamicMinimapSetting settings, LiveSnapshot snapshot) {
-        java.util.List<PreviewText> texts = new java.util.ArrayList<>(16);
+        List<PreviewText> texts = new ArrayList<>(16);
         BufferedImage stage = settingsPreviewImage(settings, snapshot, texts);
         byte[] png = stage == null ? null : toPng(stage);
-        return png == null ? null : new SettingsPreview(png, java.util.List.copyOf(texts));
+        return png == null ? null : new SettingsPreview(png, List.copyOf(texts));
     }
 
     /**
@@ -957,7 +956,7 @@ public final class DynamicMinimapRenderer {
      * {@code texts} is given it receives the panel and N/E/S/W labels, placed on the stage.
      */
     private static BufferedImage settingsPreviewImage(DynamicMinimapSetting settings, LiveSnapshot snapshot,
-                                                      java.util.List<PreviewText> texts) {
+                                                      List<PreviewText> texts) {
         if (snapshot == null || snapshot.terrain() == null) return null;
         DynamicMinimapSetting preview = settings.copy();
         preview.normalize();
@@ -965,7 +964,7 @@ public final class DynamicMinimapRenderer {
         // The live HUD's own layout, so the preview's map, panel and labels sit exactly as in game.
         HudLayout layout = HudLayout.of(preview, mapSize);
 
-        // The overlay is composited directly (it used to be PNG encoded and decoded first).
+        // The overlay is composited directly, with no PNG round trip.
         BufferedImage overlay = renderHudOverlayImage(preview, layout, snapshot.frameAngle(), true);
         if (overlay == null) return null;
         // Decoded terrain and icons for this snapshot, shared by every preview render of the page.
@@ -992,9 +991,9 @@ public final class DynamicMinimapRenderer {
                 // Markers as the live HUD has them (it runs with the page's settings while the page is
                 // open), each drawn from its own kind, colour and size: map markers first, then
                 // creatures, then other players on top, as on the live map.
-                java.util.List<double[]> occupied = new java.util.ArrayList<>();
-                java.util.List<PreviewMarker> creatures = new java.util.ArrayList<>();
-                java.util.List<PreviewMarker> players = new java.util.ArrayList<>();
+                List<double[]> occupied = new ArrayList<>();
+                List<PreviewMarker> creatures = new ArrayList<>();
+                List<PreviewMarker> players = new ArrayList<>();
                 boolean deathShown = false, mapShown = false;
                 for (PreviewMarker marker : snapshot.markers()) {
                     if (marker.kind() == MARKER_CREATURE) creatures.add(marker);
@@ -1027,8 +1026,8 @@ public final class DynamicMinimapRenderer {
 
             int stageW = PREVIEW_STAGE_WIDTH, stageH = PREVIEW_STAGE_HEIGHT;
             BufferedImage stage = new BufferedImage(stageW, stageH, BufferedImage.TYPE_INT_ARGB);
-            Graphics2D sg = stage.createGraphics();
-            sg.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+            Graphics2D stageGraphics = stage.createGraphics();
+            stageGraphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
             // Keep the minimap at the same preview scale when the Info Panel is disabled.
             // The live HUD correctly collapses to the map alone, but using that smaller image
             // as the preview's scale reference made the map expand to fill the preview stage.
@@ -1042,14 +1041,14 @@ public final class DynamicMinimapRenderer {
             }
             double scale = Math.min((stageW - 8.0) / scaleReferenceWidth,
                     (stageH - 8.0) / scaleReferenceHeight);
-            int w = Math.max(1, (int)Math.round(hud.getWidth() * scale));
-            int h = Math.max(1, (int)Math.round(hud.getHeight() * scale));
-            sg.drawImage(hud, (stageW - w) / 2, (stageH - h) / 2, w, h, null);
-            sg.dispose();
+            int drawnWidth = Math.max(1, (int)Math.round(hud.getWidth() * scale));
+            int drawnHeight = Math.max(1, (int)Math.round(hud.getHeight() * scale));
+            stageGraphics.drawImage(hud, (stageW - drawnWidth) / 2, (stageH - drawnHeight) / 2, drawnWidth, drawnHeight, null);
+            stageGraphics.dispose();
             if (texts != null) {
                 // Same stage transform as the HUD image above (hud pixels -> stage pixels).
-                double scaleX = (double)w / hud.getWidth(), scaleY = (double)h / hud.getHeight();
-                previewTexts(texts, preview, snapshot, layout, (stageW - w) / 2, (stageH - h) / 2, scaleX, scaleY);
+                double scaleX = (double)drawnWidth / hud.getWidth(), scaleY = (double)drawnHeight / hud.getHeight();
+                previewTexts(texts, preview, snapshot, layout, (stageW - drawnWidth) / 2, (stageH - drawnHeight) / 2, scaleX, scaleY);
             }
             return stage;
         } catch (Exception ignored) { return null; }
@@ -1062,11 +1061,11 @@ public final class DynamicMinimapRenderer {
      */
     private static boolean drawLiveMarker(Graphics2D g, DecodedPreview decoded, DynamicMinimapSetting preview,
                                           PreviewMarker marker, double ratio, int mapX, int mapY,
-                                          java.util.List<double[]> occupied) {
+                                          List<double[]> occupied) {
         boolean icon = marker.key() != null; // Creature face or player head.
         byte[] image = icon ? DynamicCreatureIcons.previewIcon(marker.key(), marker.rgb())
                 : marker.image() != null
-                ? dev.scyphoz.dappermap.integration.NativeWorldMapIntegration.previewIcon(marker.image(), marker.rgb())
+                ? NativeWorldMapIntegration.previewIcon(marker.image(), marker.rgb())
                 : renderDot(marker.rgb());
         if (image == null && icon) image = renderDot(marker.rgb()); // Face still being drawn: a dot this time.
         if (image == null) return false;
@@ -1087,7 +1086,7 @@ public final class DynamicMinimapRenderer {
      * colours and Marker Size, so colour and size edits can still be judged.
      */
     private static void drawCreatureSamples(Graphics2D g, DecodedPreview decoded, DynamicMinimapSetting preview,
-                                            int mapX, int mapY, int mapSize, java.util.List<double[]> occupied) {
+                                            int mapX, int mapY, int mapSize, List<double[]> occupied) {
         // Hostile Only hides neutral and friendly creatures, so the samples do too; Uncollected
         // Memories adds one in the memory colour (memory creatures are rarely hostile).
         boolean memorySample = preview.memoryHints && !preview.hostileCreaturesOnly;
@@ -1097,13 +1096,13 @@ public final class DynamicMinimapRenderer {
                 ? new DynamicMinimapColours.Key[]{HOSTILE_ACTIVE, HOSTILE, NEUTRAL, FRIENDLY, MEMORY}
                 : new DynamicMinimapColours.Key[]{HOSTILE_ACTIVE, HOSTILE, NEUTRAL, FRIENDLY};
         double[][] positions = {{0.28, 0.32}, {0.68, 0.34}, {0.30, 0.68}, {0.70, 0.68}, {0.50, 0.80}};
-        java.util.List<double[]> samples = new java.util.ArrayList<>();
+        List<double[]> samples = new ArrayList<>();
         double separation = mapSize * 0.18;
         // Spots clear of the other samples and markers first, then any free spot.
         for (int pass = 0; pass < 2 && samples.size() < kinds.length; pass++) {
-            for (double[] fallback : positions) {
+            for (double[] position : positions) {
                 if (samples.size() == kinds.length) break;
-                double[] candidate = {mapSize * fallback[0], mapSize * fallback[1]};
+                double[] candidate = {mapSize * position[0], mapSize * position[1]};
                 if ((pass == 1 || previewPositionClear(candidate, occupied, separation * 0.55))
                         && previewPositionClear(candidate, samples, separation * (pass == 1 ? 0.55 : 1.0))) samples.add(candidate);
             }
@@ -1125,7 +1124,7 @@ public final class DynamicMinimapRenderer {
      */
     private static void drawMarkerSamples(Graphics2D g, DecodedPreview decoded, DynamicMinimapSetting preview,
                                           LiveSnapshot snapshot, int mapX, int mapY, int mapSize,
-                                          java.util.List<double[]> occupied, boolean player, boolean death, boolean map) {
+                                          List<double[]> occupied, boolean player, boolean death, boolean map) {
         if (player) {
             int rgb = preview.colours.rgb(PLAYERS);
             byte[] icon = playerPreviewIcon(preview,
@@ -1135,14 +1134,14 @@ public final class DynamicMinimapRenderer {
         }
         int mapMarkerSize = DynamicMinimapSetting.scaledBy(preview.scaledMarkerSize(18), preview.markerMap);
         if (death) {
-            byte[] image = dev.scyphoz.dappermap.integration.NativeWorldMapIntegration.previewIcon(
-                    dev.scyphoz.dappermap.integration.NativeWorldMapIntegration.DEATH_ICON, preview.colours.rgb(DEATH));
+            byte[] image = NativeWorldMapIntegration.previewIcon(
+                    NativeWorldMapIntegration.DEATH_ICON, preview.colours.rgb(DEATH));
             if (image != null) drawSample(g, decoded, image, mapMarkerSize, sampleSpot(0.24, 0.50, mapSize), mapX, mapY, occupied);
         }
         if (map) {
             // Hytale's spawn icon stands in for world-map markers (untinted, as on the live map).
-            byte[] image = dev.scyphoz.dappermap.integration.NativeWorldMapIntegration.previewIcon(
-                    dev.scyphoz.dappermap.integration.NativeWorldMapIntegration.SPAWN_ICON, 0xFFFFFF);
+            byte[] image = NativeWorldMapIntegration.previewIcon(
+                    NativeWorldMapIntegration.SPAWN_ICON, 0xFFFFFF);
             if (image != null) drawSample(g, decoded, image, mapMarkerSize, sampleSpot(0.50, 0.25, mapSize), mapX, mapY, occupied);
         }
     }
@@ -1160,18 +1159,18 @@ public final class DynamicMinimapRenderer {
 
     /** Draws one sample centred on {@code spot} (map units) and marks the spot as taken. */
     private static void drawSample(Graphics2D g, DecodedPreview decoded, byte[] image, int size, double[] spot,
-                                   int mapX, int mapY, java.util.List<double[]> occupied) {
+                                   int mapX, int mapY, List<double[]> occupied) {
         drawPreviewAsset(g, decoded, image, mapX + spot[0] - size / 2.0, mapY + spot[1] - size / 2.0, size);
         occupied.add(spot);
     }
 
     /** Where a marker sample goes: its fixed spot (fractions of the map). */
-    private static double[] sampleSpot(double fallbackX, double fallbackY, int mapSize) {
-        return new double[]{mapSize * fallbackX, mapSize * fallbackY};
+    private static double[] sampleSpot(double fractionX, double fractionY, int mapSize) {
+        return new double[]{mapSize * fractionX, mapSize * fractionY};
     }
 
     /** True when the candidate point is at least minimumDistance from every other point. */
-    private static boolean previewPositionClear(double[] candidate, java.util.List<double[]> others,
+    private static boolean previewPositionClear(double[] candidate, List<double[]> others,
                                                 double minimumDistance) {
         for (double[] other : others) {
             if (Math.hypot(candidate[0] - other[0], candidate[1] - other[1]) < minimumDistance) {
@@ -1186,13 +1185,13 @@ public final class DynamicMinimapRenderer {
      * plus the extent its scale is based on. Independent of the HUD X/Y position.
      * {@code texts}: the HUD's native labels, in the trimmed {@code hud} image's pixels.
      */
-    private record PositionPreviewBase(BufferedImage hud, int scaleReference, java.util.List<PreviewText> texts) {}
+    private record PositionPreviewBase(BufferedImage hud, int scaleReference, List<PreviewText> texts) {}
 
     /** A cached base, valid for one snapshot and one draft (compared without its X/Y position). */
     private record CachedPositionBase(LiveSnapshot snapshot, DynamicMinimapSetting settings, PositionPreviewBase base) {}
 
     /** A few recent bases (one per open settings page, typically), so slider moves skip the HUD render. */
-    private static final java.util.ArrayDeque<CachedPositionBase> POSITION_BASES = new java.util.ArrayDeque<>();
+    private static final ArrayDeque<CachedPositionBase> POSITION_BASES = new ArrayDeque<>();
     private static final int POSITION_BASE_LIMIT = 4;
 
     /** Drops this (closed) page's cached preview bases; other players' open pages keep theirs. */
@@ -1213,12 +1212,12 @@ public final class DynamicMinimapRenderer {
      * The images are only read (drawImage). Render pool only.
      */
     private static final class DecodedPreview {
-        /** Icon arrays remembered per snapshot; new arrays beyond this just decode as before. */
+        /** Icon arrays remembered per snapshot; new arrays beyond this are decoded each time. */
         private static final int ICON_LIMIT = 64;
         /** The terrain PNG this entry decodes (identity): snapshots sharing a terrain share the decodes. */
         final byte[] terrainPng;
         private volatile BufferedImage terrain;
-        private final java.util.IdentityHashMap<byte[], BufferedImage> icons = new java.util.IdentityHashMap<>();
+        private final IdentityHashMap<byte[], BufferedImage> icons = new IdentityHashMap<>();
 
         DecodedPreview(byte[] terrainPng) { this.terrainPng = terrainPng; }
 
@@ -1233,6 +1232,7 @@ public final class DynamicMinimapRenderer {
             return image;
         }
 
+        /** The decoded icon, remembered for the next preview of this terrain. */
         BufferedImage icon(byte[] png) {
             synchronized (this.icons) {
                 BufferedImage image = this.icons.get(png);
@@ -1254,11 +1254,12 @@ public final class DynamicMinimapRenderer {
     }
 
     /** Recent terrains' decodes (one per open settings page, typically), most recent first. */
-    private static final java.util.ArrayDeque<DecodedPreview> DECODED_PREVIEWS = new java.util.ArrayDeque<>();
+    private static final ArrayDeque<DecodedPreview> DECODED_PREVIEWS = new ArrayDeque<>();
     private static final int DECODED_PREVIEW_LIMIT = 4;
     /** Terrain pixels kept decoded across snapshots (8M ARGB pixels = 32 MB; the default size is ~0.6M each). */
     private static final long DECODED_PREVIEW_PIXELS = 8L * 1024L * 1024L;
 
+    /** The decoded images for a snapshot, shared by every snapshot with the same terrain. */
     private static DecodedPreview decodedPreview(LiveSnapshot snapshot) {
         synchronized (DECODED_PREVIEWS) {
             DecodedPreview found = null;
@@ -1287,7 +1288,6 @@ public final class DynamicMinimapRenderer {
         }
     }
 
-    /** Every public instance field of the settings, except the HUD position (the base does not depend on it). */
     /**
      * Renders the Position-tab preview as a complete screen rather than a close-up of the HUD.
      * The HUD image is the same settings preview used by the other tabs, scaled and placed from
@@ -1313,8 +1313,9 @@ public final class DynamicMinimapRenderer {
         return composePositionPreview(base, draft);
     }
 
+    /** The HUD image the Position tab moves around, cropped to its visible part. */
     private static PositionPreviewBase positionPreviewBase(DynamicMinimapSetting settings, LiveSnapshot snapshot) {
-        java.util.List<PreviewText> stageTexts = new java.util.ArrayList<>(16);
+        List<PreviewText> stageTexts = new ArrayList<>(16);
         BufferedImage hud = settingsPreviewImage(settings, snapshot, stageTexts);
         if (hud == null) return null;
         // The preview stage is a transparent canvas with the HUD centred inside it. Position the
@@ -1324,7 +1325,7 @@ public final class DynamicMinimapRenderer {
         int[] bounds = DapperMapUtil.opaqueBounds(hud, 0);
         if (bounds != null) hud = hud.getSubimage(bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]);
         // Labels move with the trim: stage pixels -> trimmed HUD pixels (composePositionPreview places them).
-        java.util.List<PreviewText> texts = bounds == null ? stageTexts
+        List<PreviewText> texts = bounds == null ? stageTexts
                 : moveTexts(stageTexts, -bounds[0], -bounds[1], 1.0D, 1.0D);
         int scaleReference = Math.max(hud.getWidth(), hud.getHeight());
         if (!settings.infoPanelShown()) {
@@ -1344,13 +1345,13 @@ public final class DynamicMinimapRenderer {
     }
 
     /** Labels shifted by (dx, dy) and then scaled about the origin (x' = (x + dx) * scale). */
-    private static java.util.List<PreviewText> moveTexts(java.util.List<PreviewText> texts, double dx, double dy,
-                                                         double scaleX, double scaleY) {
-        java.util.List<PreviewText> moved = new java.util.ArrayList<>(texts.size());
-        for (PreviewText t : texts) {
-            moved.add(new PreviewText(t.id(), t.text(), (t.x() + dx) * scaleX, (t.y() + dy) * scaleY,
-                    t.width() * scaleX, t.height() * scaleY, t.fontSize() * scaleY, t.colour(), t.bold(),
-                    t.letterSpacing() * scaleX, t.alignment()));
+    private static List<PreviewText> moveTexts(List<PreviewText> texts, double dx, double dy,
+                                               double scaleX, double scaleY) {
+        List<PreviewText> moved = new ArrayList<>(texts.size());
+        for (PreviewText text : texts) {
+            moved.add(new PreviewText(text.id(), text.text(), (text.x() + dx) * scaleX, (text.y() + dy) * scaleY,
+                    text.width() * scaleX, text.height() * scaleY, text.fontSize() * scaleY, text.colour(), text.bold(),
+                    text.letterSpacing() * scaleX, text.alignment()));
         }
         return moved;
     }
@@ -1359,8 +1360,8 @@ public final class DynamicMinimapRenderer {
     private static SettingsPreview composePositionPreview(PositionPreviewBase base, DynamicMinimapSetting settings) {
         try {
             BufferedImage hud = base.hud();
-            int width = 360;
-            int height = 286;
+            int width = PREVIEW_STAGE_WIDTH;
+            int height = PREVIEW_STAGE_HEIGHT;
             int inset = 8;
             int widgetExtent = 154;
             double widgetScale = widgetExtent / (double) base.scaleReference();
@@ -1387,13 +1388,14 @@ public final class DynamicMinimapRenderer {
             if (png == null) return null;
             // The HUD's labels, scaled and placed exactly like its image on the small screen.
             double scaleX = (double)widgetWidth / hud.getWidth(), scaleY = (double)widgetHeight / hud.getHeight();
-            return new SettingsPreview(png, java.util.List.copyOf(
+            return new SettingsPreview(png, List.copyOf(
                     moveTexts(base.texts(), x / scaleX, y / scaleY, scaleX, scaleY)));
         } catch (Exception ignored) {
             return null;
         }
     }
 
+    /** Draws one icon at a rounded position; nothing when it can't be decoded. */
     private static void drawPreviewAsset(Graphics2D g, DecodedPreview decoded, byte[] png,
                                          double x, double y, int size) {
         if (png == null) return;
@@ -1424,7 +1426,8 @@ public final class DynamicMinimapRenderer {
     public record HudText(String[] headings, String[] cardinals) {
         public static final HudText ENGLISH = new HudText(READOUT_HEADINGS, CARDINAL_LETTERS);
 
-        public static HudText of(dev.scyphoz.dappermap.util.DapperMapUtil.Lang lang) {
+        /** The HUD's fixed words in a player's language. */
+        public static HudText of(DapperMapUtil.Lang lang) {
             String[] headings = new String[READOUT_HEADINGS.length], cardinals = new String[CARDINAL_LETTERS.length];
             for (int i = 0; i < headings.length; i++) headings[i] = lang.get(READOUT_HEADING_KEYS[i], READOUT_HEADINGS[i]);
             for (int i = 0; i < cardinals.length; i++) cardinals[i] = lang.get(CARDINAL_KEYS[i], CARDINAL_LETTERS[i]);
@@ -1496,12 +1499,12 @@ public final class DynamicMinimapRenderer {
      * Native labels for the settings preview: the info panel (same layout as the live HUD's labels)
      * and the N/E/S/W letters, converted from HUD pixels to stage pixels.
      */
-    private static void previewTexts(java.util.List<PreviewText> out, DynamicMinimapSetting settings,
+    private static void previewTexts(List<PreviewText> out, DynamicMinimapSetting settings,
                                      LiveSnapshot snapshot, HudLayout layout,
                                      int offsetX, int offsetY, double scaleX, double scaleY) {
         int mapX = layout.mapX(), mapY = layout.mapY(), mapSize = layout.mapSize();
-        java.util.function.DoubleUnaryOperator sx = value -> offsetX + value * scaleX;
-        java.util.function.DoubleUnaryOperator sy = value -> offsetY + value * scaleY;
+        DoubleUnaryOperator toStageX = value -> offsetX + value * scaleX;
+        DoubleUnaryOperator toStageY = value -> offsetY + value * scaleY;
         if (settings.showCompassLetters) {
             boolean dashes = settings.showCardinalDashes;
             double letterScale = settings.compassLetterScale();
@@ -1513,8 +1516,8 @@ public final class DynamicMinimapRenderer {
                 double[] centre = cardinalLetterCentre(i, snapshot.frameAngle(), settings.isCircle(), dashes, letterScale);
                 double x = mapX + centre[0] * mapSize - box / 2, y = mapY + centre[1] * mapSize - box / 2;
                 String letter = text.cardinals()[i];
-                out.add(new PreviewText("PreviewCardinal" + i, letter, sx.applyAsDouble(x),
-                        sy.applyAsDouble(y), box * scaleX, box * scaleY, font * HudText.cardinalFontScale(letter) * scaleY,
+                out.add(new PreviewText("PreviewCardinal" + i, letter, toStageX.applyAsDouble(x),
+                        toStageY.applyAsDouble(y), box * scaleX, box * scaleY, font * HudText.cardinalFontScale(letter) * scaleY,
                         colour, true, 0, 1));
             }
         }
@@ -1537,9 +1540,26 @@ public final class DynamicMinimapRenderer {
                 text = values[label.row()] == null ? "" : values[label.row()];
                 colour = READOUT_COLOURS[label.row()];
             }
-            out.add(new PreviewText(id, text, sx.applyAsDouble(label.x()), sy.applyAsDouble(label.y()),
+            out.add(new PreviewText(id, text, toStageX.applyAsDouble(label.x()), toStageY.applyAsDouble(label.y()),
                     label.width() * scaleX, label.height() * scaleY, label.fontSize() * scaleY,
                     settings.colours.hex(colour), label.bold(), label.letterSpacing() * scaleX, alignment));
+        }
+    }
+
+    /**
+     * Measurements of the Info Panel beside a round map, shared by its outline and its bright edge so the
+     * two always line up: the box, its centre, and how deep ({@code inset}) and long ({@code spread} each
+     * way) the curve facing the map is.
+     */
+    private record PanelShape(double x0, double y0, double x1, double y1, double cx, double cy, double inset, double spread) {
+        /** Corner radius. */
+        static final double CORNER = 10.0D;
+        static PanelShape of(DynamicMinimapSetting settings, int x, int y, int width, int height) {
+            double x0 = x + 1.0D, y0 = y + 1.0D, x1 = x + width - 1.0D, y1 = y + height - 1.0D;
+            boolean beside = settings.infoPanelPosition == DynamicMinimapSetting.INFO_LEFT
+                    || settings.infoPanelPosition == DynamicMinimapSetting.INFO_RIGHT;
+            return new PanelShape(x0, y0, x1, y1, (x0 + x1) / 2.0D, (y0 + y1) / 2.0D,
+                    Math.min(10.0D, Math.min(width, height) * 0.07D), Math.min(60.0D, (beside ? height : width) * 0.34D));
         }
     }
 
@@ -1548,19 +1568,6 @@ public final class DynamicMinimapRenderer {
                                                int x, int y, int width, int height) {
         graphics.setStroke(new BasicStroke(1.0F, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
         graphics.setColor(settings.colours.awt(TICKS, 105));
-
-        double x0 = x + 1.0D;
-        double y0 = y + 1.0D;
-        double x1 = x + width - 1.0D;
-        double y1 = y + height - 1.0D;
-        double cx = (x0 + x1) / 2.0D;
-        double cy = (y0 + y1) / 2.0D;
-        double corner = 10.0D;
-        double inset = Math.min(10.0D, Math.min(width, height) * 0.07D);
-        double spread = Math.min(60.0D,
-                (settings.infoPanelPosition == DynamicMinimapSetting.INFO_LEFT
-                        || settings.infoPanelPosition == DynamicMinimapSetting.INFO_RIGHT
-                        ? height : width) * 0.34D);
 
         // Non-circular styles keep a straight map-facing edge, now spanning the full side.
         if (!settings.isCircle()) {
@@ -1580,6 +1587,9 @@ public final class DynamicMinimapRenderer {
 
         // Circular styles trace the complete map-facing side of the glass shell: straight
         // sections at the ends plus the shallow inward curve around the minimap.
+        PanelShape shape = PanelShape.of(settings, x, y, width, height);
+        double x0 = shape.x0(), y0 = shape.y0(), x1 = shape.x1(), y1 = shape.y1(), cx = shape.cx(), cy = shape.cy();
+        double corner = PanelShape.CORNER, inset = shape.inset(), spread = shape.spread();
         Path2D.Double edge = new Path2D.Double();
         switch (settings.infoPanelPosition) {
             case DynamicMinimapSetting.INFO_RIGHT -> {
@@ -1634,6 +1644,7 @@ public final class DynamicMinimapRenderer {
         }
     }
 
+    /** The Info Panel's outline: a rounded box, with the side facing a round map curved to follow it. */
     private static Path2D.Double panelShellPath(DynamicMinimapSetting settings,
                                                 int panelX, int panelY,
                                                 int panelWidth, int panelHeight) {
@@ -1644,17 +1655,9 @@ public final class DynamicMinimapRenderer {
             return path;
         }
 
-        double x0 = panelX + 1.0D;
-        double y0 = panelY + 1.0D;
-        double x1 = panelX + panelWidth - 1.0D;
-        double y1 = panelY + panelHeight - 1.0D;
-        double cx = (x0 + x1) / 2.0D;
-        double cy = (y0 + y1) / 2.0D;
-        double corner = 10.0D;
-        double inset = Math.min(10.0D, Math.min(panelWidth, panelHeight) * 0.07D);
-        double spread = Math.min(60.0D, (settings.infoPanelPosition == DynamicMinimapSetting.INFO_LEFT
-                || settings.infoPanelPosition == DynamicMinimapSetting.INFO_RIGHT
-                ? panelHeight : panelWidth) * 0.34D);
+        PanelShape shape = PanelShape.of(settings, panelX, panelY, panelWidth, panelHeight);
+        double x0 = shape.x0(), y0 = shape.y0(), x1 = shape.x1(), y1 = shape.y1(), cx = shape.cx(), cy = shape.cy();
+        double corner = PanelShape.CORNER, inset = shape.inset(), spread = shape.spread();
 
         // The rounded panel outline, with the inward curve on the side facing the map.
         if (settings.infoPanelPosition == DynamicMinimapSetting.INFO_RIGHT) {
@@ -1697,6 +1700,7 @@ public final class DynamicMinimapRenderer {
     /** Dot PNGs by colour: identical for every player, so each colour is drawn and encoded once. */
     private static final PngCache DOT_CACHE = new PngCache(64, 512 * 1024);
 
+    /** A marker dot in one colour, from the cache or drawn now. */
     public static byte[] renderDot(int rgb) {
         byte[] cached = DOT_CACHE.get(rgb);
         if (cached != null) return cached;
@@ -1705,30 +1709,32 @@ public final class DynamicMinimapRenderer {
         return png;
     }
 
+    /** A 32 pixel dot with a dark outline. */
     private static byte[] drawDot(int rgb) {
-        BufferedImage image = new BufferedImage(32, 32, 2);
+        BufferedImage image = new BufferedImage(32, 32, BufferedImage.TYPE_INT_ARGB);
         Graphics2D graphics = DapperMapUtil.antialiased(image);
         int center = 16;
         int radius = 12;
         graphics.setColor(withAlpha(FIXED_MARKER_OUTLINE, 200));
         graphics.fillOval(center - radius - 2, center - radius - 2, (radius + 2) * 2, (radius + 2) * 2);
-        graphics.setColor(new Color(-16777216 | rgb, true));
+        graphics.setColor(new Color(0xFF000000 | rgb, true));
         graphics.fillOval(center - radius, center - radius, radius * 2, radius * 2);
         graphics.dispose();
         return toPng(image);
     }
 
+    /** The player's locator arrow pointing at {@code angle} (radians, clockwise from up). */
     public static byte[] renderSelfArrow(double angle, DynamicMinimapColours colours) {
         ArrowKey key = new ArrowKey(Double.doubleToLongBits(angle), colours.rgb(DynamicMinimapColours.Key.SELF));
         byte[] cached = ARROW_CACHE.get(key);
         if (cached != null) return cached;
-        BufferedImage image = new BufferedImage(40, 40, 2);
+        BufferedImage image = new BufferedImage(40, 40, BufferedImage.TYPE_INT_ARGB);
         Graphics2D graphics = DapperMapUtil.antialiased(image);
         double radius = 12.8;
         Path2D.Double arrow = new Path2D.Double();
-        arrow.moveTo((double)0.0F, -radius);
+        arrow.moveTo(0.0D, -radius);
         arrow.lineTo(radius * 0.72, radius);
-        arrow.lineTo((double)0.0F, radius * 0.35);
+        arrow.lineTo(0.0D, radius * 0.35);
         arrow.lineTo(-radius * 0.72, radius);
         arrow.closePath();
         AffineTransform previous = graphics.getTransform();
@@ -1812,6 +1818,10 @@ public final class DynamicMinimapRenderer {
         return Math.floorMod(Math.round(bucket / (float)step) * step, ROTATION_BUCKETS);
     }
 
+    /**
+     * The nearest of the fixed headings the map is drawn at. Turning the map in steps lets images be
+     * reused.
+     */
     public static int rotationBucket(double angle) {
         if (Double.isNaN(angle)) {
             return 0;
@@ -1822,6 +1832,7 @@ public final class DynamicMinimapRenderer {
         return Math.floorMod(bucket, ROTATION_BUCKETS);
     }
 
+    /** The angle (radians) of a heading bucket. */
     public static double bucketAngle(int bucket) {
         int normalized = Math.floorMod(bucket, ROTATION_BUCKETS);
         return (double)normalized * (Math.PI * 2.0D) / (double)ROTATION_BUCKETS;
@@ -1849,7 +1860,7 @@ public final class DynamicMinimapRenderer {
 
     /** Logical side length of the terrain image the HUD shows for these settings. */
     public static int terrainImagePixels(DynamicMinimapSetting settings) {
-        return settings.rotationMode == DynamicMinimapSetting.ROTATION_PLAYER_UP
+        return settings.isPlayerUp()
                 ? rotationCropPixels(settings) : bufferPixels(settings);
     }
 
@@ -1876,8 +1887,8 @@ public final class DynamicMinimapRenderer {
         /** Colour reduction shared by every frame of this terrain (built on first use; null = none). */
         private ColourReduction reduction;
         private boolean reductionBuilt;
-        private final java.util.LinkedHashMap<Integer, DynamicAssetPublisher.PreparedAsset> frames =
-                new java.util.LinkedHashMap<>(16, 0.75F, true);
+        private final LinkedHashMap<Integer, DynamicAssetPublisher.PreparedAsset> frames =
+                new LinkedHashMap<>(16, 0.75F, true);
         private int frameBytes;
 
         private RotationSource(BufferedImage image, int cropTexels, double visibleRadius, double panReach) {
@@ -2077,9 +2088,10 @@ public final class DynamicMinimapRenderer {
         };
     }
 
+    /** The on-screen direction of a Hytale yaw on a north-up map (radians, clockwise from up). */
     public static double screenAngleForYaw(double yaw) {
         if (Double.isNaN(yaw)) {
-            return (double)0.0F;
+            return 0.0D;
         } else {
             double screenX = -Math.sin(yaw);
             double screenY = -Math.cos(yaw);
@@ -2155,7 +2167,7 @@ public final class DynamicMinimapRenderer {
                     // Inside the ring: the badge joins the bezel and cuts an inward recess.
                     double join = (center - 10) / divisor;
                     g.setStroke(new BasicStroke((float) (badgeSize + 2), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
-                    g.draw(new java.awt.geom.Line2D.Double(x, y, center + dx * join, center + dy * join));
+                    g.draw(new Line2D.Double(x, y, center + dx * join, center + dy * join));
                 }
                 g.fill(badge);
                 g.setStroke(new BasicStroke(.6F));g.setColor(colours.awt(TICKS, 65));g.draw(badge);
@@ -2174,12 +2186,13 @@ public final class DynamicMinimapRenderer {
         }
     }
 
+    /** One dash pointing at the centre, between two distances from it. */
     private static void drawRadialTick(Graphics2D graphics, int centerX, int centerY, double outerRadius, double innerRadius, double angle, float width, Color color) {
         int x1 = (int)Math.round((double)centerX + Math.cos(angle) * outerRadius);
         int y1 = (int)Math.round((double)centerY + Math.sin(angle) * outerRadius);
         int x2 = (int)Math.round((double)centerX + Math.cos(angle) * innerRadius);
         int y2 = (int)Math.round((double)centerY + Math.sin(angle) * innerRadius);
-        graphics.setStroke(new BasicStroke(width, 1, 1));
+        graphics.setStroke(new BasicStroke(width, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
         graphics.setColor(color);
         graphics.drawLine(x1, y1, x2, y2);
     }
@@ -2217,7 +2230,7 @@ public final class DynamicMinimapRenderer {
 
     /** Sets the terrain colour limit: 0 keeps full colour, otherwise 32..256 colours. */
     public static void setTerrainColours(int colours) {
-        terrainColours = colours <= 0 ? 0 : Math.max(32, Math.min(256, colours));
+        terrainColours = DapperMapConfig.normaliseTerrainColours(colours);
     }
 
     /** Most translucent colours kept exact (the map background and its rotated corners). */
@@ -2274,11 +2287,11 @@ public final class DynamicMinimapRenderer {
             int[] palette = new int[boxes + translucentCount];
             System.arraycopy(this.boxColours, 0, palette, 0, boxes);
             System.arraycopy(translucent, 0, palette, boxes, translucentCount);
-            var model = new java.awt.image.IndexColorModel(8, palette.length, palette, 0, true, -1,
-                    java.awt.image.DataBuffer.TYPE_BYTE);
+            var model = new IndexColorModel(8, palette.length, palette, 0, true, -1,
+                    DataBuffer.TYPE_BYTE);
             // Wrap the index array directly (same layout as TYPE_BYTE_INDEXED, no copy).
-            var raster = java.awt.image.Raster.createInterleavedRaster(
-                    new java.awt.image.DataBufferByte(pixels, pixels.length), width, height, width, 1, new int[]{0}, null);
+            var raster = Raster.createInterleavedRaster(
+                    new DataBufferByte(pixels, pixels.length), width, height, width, 1, new int[]{0}, null);
             return new BufferedImage(model, raster, false, null);
         }
     }
@@ -2327,18 +2340,18 @@ public final class DynamicMinimapRenderer {
         }
         int translucentSlots = Math.min(MAX_TRANSLUCENT, translucentCount + extraTranslucent);
         int occupied = 0;
-        for (int c : count) if (c > 0) occupied++;
+        for (int pixelCount : count) if (pixelCount > 0) occupied++;
         // Occupied bins as parallel arrays: bin index, pixel count and mean colour.
         int[] bins = new int[occupied], pixels = new int[occupied];
         float[] meanR = new float[occupied], meanG = new float[occupied], meanB = new float[occupied];
         for (int bin = 0, i = 0; bin < count.length; bin++) {
-            int c = count[bin];
-            if (c == 0) continue;
+            int pixelCount = count[bin];
+            if (pixelCount == 0) continue;
             bins[i] = bin;
-            pixels[i] = c;
-            meanR[i] = (float)sumR[bin] / c;
-            meanG[i] = (float)sumG[bin] / c;
-            meanB[i] = (float)sumB[bin] / c;
+            pixels[i] = pixelCount;
+            meanR[i] = (float)sumR[bin] / pixelCount;
+            meanG[i] = (float)sumG[bin] / pixelCount;
+            meanB[i] = (float)sumB[bin] / pixelCount;
             i++;
         }
 
@@ -2353,8 +2366,8 @@ public final class DynamicMinimapRenderer {
         boxError[0] = Double.MAX_VALUE; // Always split first (unless it is a single bin).
         long[] sortKeys = new long[occupied];
         // Prefix sums over a sorted box: pixels, weighted channel sums, weighted sum of squares.
-        double[] prefixN = new double[occupied + 1], prefixR = new double[occupied + 1],
-                prefixG = new double[occupied + 1], prefixB = new double[occupied + 1], prefixQ = new double[occupied + 1];
+        double[] prefixPixels = new double[occupied + 1], prefixR = new double[occupied + 1],
+                prefixG = new double[occupied + 1], prefixB = new double[occupied + 1], prefixSquares = new double[occupied + 1];
         while (boxes < budget) {
             int pick = -1;
             for (int i = 0; i < boxes; i++)
@@ -2364,24 +2377,24 @@ public final class DynamicMinimapRenderer {
             // Sort the box along its widest channel (means are >= 0, so float bits sort numerically).
             float[] axis = widestChannel(order, start, end, pixels, meanR, meanG, meanB);
             for (int i = start; i < end; i++) sortKeys[i] = ((long)Float.floatToIntBits(axis[order[i]]) << 32) | order[i];
-            java.util.Arrays.sort(sortKeys, start, end);
+            Arrays.sort(sortKeys, start, end);
             for (int i = start; i < end; i++) order[i] = (int)sortKeys[i];
             for (int i = start, k = 1; i < end; i++, k++) {
-                int b = order[i];
-                double n = pixels[b], r = meanR[b], g = meanG[b], bl = meanB[b];
-                prefixN[k] = prefixN[k - 1] + n;
-                prefixR[k] = prefixR[k - 1] + n * r;
-                prefixG[k] = prefixG[k - 1] + n * g;
-                prefixB[k] = prefixB[k - 1] + n * bl;
-                prefixQ[k] = prefixQ[k - 1] + n * (WEIGHT_R * r * r + WEIGHT_G * g * g + WEIGHT_B * bl * bl);
+                int bin = order[i];
+                double weight = pixels[bin], red = meanR[bin], green = meanG[bin], blue = meanB[bin];
+                prefixPixels[k] = prefixPixels[k - 1] + weight;
+                prefixR[k] = prefixR[k - 1] + weight * red;
+                prefixG[k] = prefixG[k - 1] + weight * green;
+                prefixB[k] = prefixB[k - 1] + weight * blue;
+                prefixSquares[k] = prefixSquares[k - 1] + weight * (WEIGHT_R * red * red + WEIGHT_G * green * green + WEIGHT_B * blue * blue);
             }
             // Error of a range = weighted sum of squares - |weighted sum|^2 / pixels.
             int split = 1;
             double best = Double.MAX_VALUE, leftError = 0, rightError = 0;
             for (int k = 1; k < length; k++) {
-                double left = prefixQ[k] - weightedSquare(prefixR[k], prefixG[k], prefixB[k]) / prefixN[k];
-                double right = (prefixQ[length] - prefixQ[k]) - weightedSquare(prefixR[length] - prefixR[k],
-                        prefixG[length] - prefixG[k], prefixB[length] - prefixB[k]) / (prefixN[length] - prefixN[k]);
+                double left = prefixSquares[k] - weightedSquare(prefixR[k], prefixG[k], prefixB[k]) / prefixPixels[k];
+                double right = (prefixSquares[length] - prefixSquares[k]) - weightedSquare(prefixR[length] - prefixR[k],
+                        prefixG[length] - prefixG[k], prefixB[length] - prefixB[k]) / (prefixPixels[length] - prefixPixels[k]);
                 if (left + right < best) { best = left + right; split = k; leftError = left; rightError = right; }
             }
             boxEnd[pick] = start + split;
@@ -2407,7 +2420,7 @@ public final class DynamicMinimapRenderer {
             boxColours[box] = 0xFF000000 | channel(boxR[box]) << 16 | channel(boxG[box]) << 8 | channel(boxB[box]);
         // Bins map to their box (unseen bins stay -1, so apply() can detect them).
         short[] binToBox = new short[32768];
-        java.util.Arrays.fill(binToBox, (short)-1);
+        Arrays.fill(binToBox, (short)-1);
         for (int i = 0; i < occupied; i++) binToBox[bins[i]] = (short)binBox[i];
         return new ColourReduction(boxColours, binToBox, translucentSlots);
     }
@@ -2441,15 +2454,15 @@ public final class DynamicMinimapRenderer {
     /** Mean array of the channel with the largest weighted pixel variance among order[start..end). */
     private static float[] widestChannel(int[] order, int start, int end, int[] pixels,
                                          float[] meanR, float[] meanG, float[] meanB) {
-        double n = 0, r = 0, g = 0, b = 0, rr = 0, gg = 0, bb = 0;
+        double totalWeight = 0, redSum = 0, greenSum = 0, blueSum = 0, redSquares = 0, greenSquares = 0, blueSquares = 0;
         for (int i = start; i < end; i++) {
-            int k = order[i];
-            double w = pixels[k];
-            n += w;
-            r += w * meanR[k]; g += w * meanG[k]; b += w * meanB[k];
-            rr += w * meanR[k] * meanR[k]; gg += w * meanG[k] * meanG[k]; bb += w * meanB[k] * meanB[k];
+            int bin = order[i];
+            double weight = pixels[bin];
+            totalWeight += weight;
+            redSum += weight * meanR[bin]; greenSum += weight * meanG[bin]; blueSum += weight * meanB[bin];
+            redSquares += weight * meanR[bin] * meanR[bin]; greenSquares += weight * meanG[bin] * meanG[bin]; blueSquares += weight * meanB[bin] * meanB[bin];
         }
-        double red = WEIGHT_R * (rr - r * r / n), green = WEIGHT_G * (gg - g * g / n), blue = WEIGHT_B * (bb - b * b / n);
+        double red = WEIGHT_R * (redSquares - redSum * redSum / totalWeight), green = WEIGHT_G * (greenSquares - greenSum * greenSum / totalWeight), blue = WEIGHT_B * (blueSquares - blueSum * blueSum / totalWeight);
         return green >= red && green >= blue ? meanG : red >= blue ? meanR : meanB;
     }
 
@@ -2481,13 +2494,13 @@ public final class DynamicMinimapRenderer {
         // Sort key: green in 1/65536 steps above the box index (box < 256 fits in 8 bits).
         long[] keys = new long[boxes];
         for (int box = 0; box < boxes; box++) keys[box] = Math.round(boxG[box] * 65536.0D) << 8 | box;
-        java.util.Arrays.sort(keys);
+        Arrays.sort(keys);
         int[] sorted = new int[boxes];
         double[] sortedG = new double[boxes];
         for (int i = 0; i < boxes; i++) { sorted[i] = (int)(keys[i] & 0xFF); sortedG[i] = (keys[i] >> 8) / 65536.0D; }
         for (int i = 0; i < binBox.length; i++) {
             double r = meanR[i], g = meanG[i], b = meanB[i];
-            int position = java.util.Arrays.binarySearch(sortedG, g);
+            int position = Arrays.binarySearch(sortedG, g);
             if (position < 0) position = -position - 1;
             double best = Double.MAX_VALUE;
             int bestBox = binBox[i];
@@ -2533,68 +2546,155 @@ public final class DynamicMinimapRenderer {
     /** {@link #paletteImage(BufferedImage)} with the source's ARGB pixels already in hand. */
     private static BufferedImage paletteImage(BufferedImage source, int[] argb) {
         if ((long)source.getWidth() * source.getHeight() < 4096L) return source;
+        int width = source.getWidth(), height = source.getHeight();
         int[] keys = new int[512], values = new int[512], colours = new int[256];
-        java.util.Arrays.fill(values, -1);
-        int count = 0;
-        for (int colour : argb) {
-            int slot = (colour * 0x9E3779B9) >>> 23;
-            while (values[slot] >= 0 && keys[slot] != colour) slot = (slot + 1) & 511;
-            if (values[slot] < 0) {
-                if (count == 256) return source;
-                keys[slot] = colour;
-                values[slot] = count;
-                colours[count++] = colour;
+        Arrays.fill(values, -1);
+        // Each pixel's palette index, found in the same pass that collects the colours.
+        byte[] indices = new byte[argb.length];
+        int count = 0, previous = 0, previousIndex = -1;
+        for (int i = 0; i < argb.length; i++) {
+            int colour = argb[i];
+            if (colour != previous || previousIndex < 0) { // Runs of one colour are looked up once.
+                int slot = (colour * 0x9E3779B9) >>> 23;
+                while (values[slot] >= 0 && keys[slot] != colour) slot = (slot + 1) & 511;
+                if (values[slot] < 0) {
+                    if (count == 256) return source;
+                    keys[slot] = colour;
+                    values[slot] = count;
+                    colours[count++] = colour;
+                }
+                previous = colour;
+                previousIndex = values[slot];
             }
+            indices[i] = (byte)previousIndex;
         }
         int bits = count <= 2 ? 1 : count <= 4 ? 2 : count <= 16 ? 4 : 8;
-        var model = new java.awt.image.IndexColorModel(bits, count, colours, 0, true, -1,
-                java.awt.image.DataBuffer.TYPE_BYTE);
-        int width = source.getWidth();
-        var indexed = new BufferedImage(width, source.getHeight(),
+        var model = new IndexColorModel(bits, count, colours, 0, true, -1,
+                DataBuffer.TYPE_BYTE);
+        var indexed = new BufferedImage(width, height,
                 bits == 8 ? BufferedImage.TYPE_BYTE_INDEXED : BufferedImage.TYPE_BYTE_BINARY, model);
-        byte[] pixels = ((java.awt.image.DataBufferByte) indexed.getRaster().getDataBuffer()).getData();
-        int stride = (width * bits + 7) / 8;
-        for (int y = 0, offset = 0; y < source.getHeight(); ++y) {
-            for (int x = 0; x < width; x++) {
-                int colour = argb[y * width + x];
-                int slot = (colour * 0x9E3779B9) >>> 23;
-                while (keys[slot] != colour || values[slot] < 0) slot = (slot + 1) & 511;
-                if (bits == 8) pixels[offset++] = (byte) values[slot];
-                else pixels[y * stride + x * bits / 8] |= (byte) (values[slot] << (8 - bits - x * bits % 8));
-            }
+        byte[] pixels = ((DataBufferByte) indexed.getRaster().getDataBuffer()).getData();
+        if (bits == 8) {
+            System.arraycopy(indices, 0, pixels, 0, indices.length);
+            return indexed;
         }
+        // 16 colours or fewer: several pixels share a byte, first pixel in the high bits.
+        int stride = (width * bits + 7) / 8;
+        for (int y = 0, i = 0; y < height; ++y)
+            for (int x = 0; x < width; x++)
+                pixels[y * stride + x * bits / 8] |= (byte)(indices[i++] << (8 - bits - x * bits % 8));
         return indexed;
     }
 
     /**
-     * Decodes a world-map chunk image into {@code target}, the backing array of {@code chunkImage}
-     * (exactly width*height pixels, ARGB). Falls back to setRGB when no backing array is available.
-     * False when the image cannot be decoded (the chunk is then left as background).
+     * Draws chunk images into one terrain image, scaled to the map's zoom. Each pixel takes the
+     * colour of the one source pixel at its centre. No smoothing: blending would turn the map's
+     * few hundred colours into tens of thousands, which makes the PNG several times bigger and
+     * softens the map. A chunk is always sampled at the same spots, wherever the buffer is
+     * centred, so terrain doesn't shimmer when the map redraws as you move.
+     *
+     * <p>Only the sampled pixels are decoded (Hytale's images hold nine pixels per block, more
+     * than most zooms show). One per render; not thread-safe.
      */
-    private static boolean decodePixels(MapImage image, int[] target, BufferedImage chunkImage) {
-        int width = image.width;
-        int height = image.height;
-        int count = width * height;
-        int[] palette = image.palette;
-        if (palette == null || palette.length == 0) return false;
-        byte[] packedIndices = image.packedIndices;
-        int bitsPerIndex = Byte.toUnsignedInt(image.bitsPerIndex);
-        boolean packed = packedIndices != null && packedIndices.length != 0 && bitsPerIndex > 0;
-        if (!packed && palette.length != count) return false;
-        int[] pixels = target != null ? target : new int[count];
-        if (packed) {
-            BitFieldArr bitField = new BitFieldArr(bitsPerIndex, count);
-            bitField.set(packedIndices);
-            for (int i = 0; i < count; ++i) {
-                int paletteIndex = bitField.get(i);
-                // Map images store RGBA; Java wants ARGB.
-                pixels[i] = Integer.rotateRight(palette[paletteIndex >= 0 && paletteIndex < palette.length ? paletteIndex : 0], 8);
-            }
-        } else {
-            for (int i = 0; i < count; ++i) pixels[i] = Integer.rotateRight(palette[i], 8);
+    private static final class ChunkStitcher {
+        private final int[] target;
+        /** Side of the square target image, and of one drawn chunk, in pixels. */
+        private final int targetSide, chunkPixels;
+        /** Source column and row for each drawn column and row, kept while the source size is the same. */
+        private int sourceWidth, sourceHeight;
+        private int[] sourceColumns, sourceRows;
+
+        ChunkStitcher(int[] target, int targetSide, int chunkPixels) {
+            this.target = target;
+            this.targetSide = targetSide;
+            this.chunkPixels = chunkPixels;
         }
-        if (target == null) chunkImage.setRGB(0, 0, width, height, pixels, 0, width);
-        return true;
+
+        /** Draws a world-map image with its top-left corner at (left, top); false when it can't be decoded. */
+        boolean draw(MapImage image, int left, int top) {
+            int width = image.width, height = image.height;
+            int[] palette = image.palette;
+            if (width <= 0 || height <= 0 || (long)width * height > Integer.MAX_VALUE
+                    || palette == null || palette.length == 0) return false;
+            int count = width * height, bits = Byte.toUnsignedInt(image.bitsPerIndex);
+            byte[] packed = image.packedIndices;
+            boolean hasIndices = packed != null && packed.length != 0 && bits > 0;
+            if (!hasIndices && palette.length != count) return false;
+            if (hasIndices && (bits == 8 || bits == 4) && packed.length >= (count * (long)bits + 7) / 8) {
+                // 16 or 256 colours (nearly every chunk): read the packed indices where they are.
+                int[] colours = new int[1 << bits];
+                for (int i = 0; i < colours.length; i++) colours[i] = argb(palette[i < palette.length ? i : 0]);
+                this.draw(packed, bits == 8, colours, null, width, height, left, top);
+                return true;
+            }
+            // Any other layout: decode the whole image first.
+            int[] pixels = new int[count];
+            if (hasIndices) {
+                BitFieldArr indices = new BitFieldArr(bits, count);
+                indices.set(packed);
+                for (int i = 0; i < count; i++) {
+                    int index = indices.get(i);
+                    pixels[i] = argb(palette[index >= 0 && index < palette.length ? index : 0]);
+                }
+            } else {
+                for (int i = 0; i < count; i++) pixels[i] = argb(palette[i]);
+            }
+            this.draw(pixels, width, height, left, top);
+            return true;
+        }
+
+        /** Draws ARGB pixels (a Cave Map image) with the top-left corner at (left, top). */
+        void draw(int[] pixels, int width, int height, int left, int top) {
+            this.draw(null, false, null, pixels, width, height, left, top);
+        }
+
+        /** Copies the sampled pixels, from {@code pixels} or else from packed palette indices. */
+        private void draw(byte[] packed, boolean wholeBytes, int[] colours, int[] pixels, int width, int height,
+                          int left, int top) {
+            if (width != this.sourceWidth || height != this.sourceHeight) {
+                this.sourceColumns = this.samplePoints(width);
+                this.sourceRows = this.samplePoints(height);
+                this.sourceWidth = width;
+                this.sourceHeight = height;
+            }
+            // The part of the chunk inside the target.
+            int firstColumn = Math.max(0, -left), lastColumn = Math.min(this.chunkPixels, this.targetSide - left);
+            int firstRow = Math.max(0, -top), lastRow = Math.min(this.chunkPixels, this.targetSide - top);
+            for (int row = firstRow; row < lastRow; row++) {
+                int sourceStart = this.sourceRows[row] * width, targetStart = (top + row) * this.targetSide + left;
+                for (int column = firstColumn; column < lastColumn; column++) {
+                    int source = sourceStart + this.sourceColumns[column];
+                    int colour = pixels != null ? pixels[source]
+                            : wholeBytes ? colours[packed[source] & 0xFF]
+                            : colours[packed[source >> 1] >>> ((source & 1) << 2) & 0xF]; // Two per byte, low half first.
+                    int alpha = colour >>> 24;
+                    if (alpha == 255) this.target[targetStart + column] = colour;
+                    else if (alpha != 0) this.target[targetStart + column] = over(colour, this.target[targetStart + column]);
+                    // Fully transparent (an unloaded part of a cave): the background shows.
+                }
+            }
+        }
+
+        /** The source pixel under the centre of each drawn pixel, along one side. */
+        private int[] samplePoints(int sourceSize) {
+            int[] points = new int[this.chunkPixels];
+            for (int i = 0; i < points.length; i++) points[i] = (int)((2L * i + 1) * sourceSize / (2L * this.chunkPixels));
+            return points;
+        }
+
+        /** Map images store RGBA; Java wants ARGB. */
+        private static int argb(int rgba) {
+            return Integer.rotateRight(rgba, 8);
+        }
+
+        /** A translucent colour laid over another (Hytale's own map images have none). */
+        private static int over(int colour, int under) {
+            int alpha = colour >>> 24, underAlpha = (under >>> 24) * (255 - alpha) / 255, total = alpha + underAlpha;
+            int red = ((colour >> 16 & 0xFF) * alpha + (under >> 16 & 0xFF) * underAlpha) / total;
+            int green = ((colour >> 8 & 0xFF) * alpha + (under >> 8 & 0xFF) * underAlpha) / total;
+            int blue = ((colour & 0xFF) * alpha + (under & 0xFF) * underAlpha) / total;
+            return total << 24 | red << 16 | green << 8 | blue;
+        }
     }
 
     /**

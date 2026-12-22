@@ -1,17 +1,27 @@
 package dev.scyphoz.dappermap.service;
 
+import com.hypixel.hytale.protocol.packets.interface_.CustomHud;
 import com.hypixel.hytale.server.core.universe.PlayerRef;
+import com.hypixel.hytale.server.core.universe.world.World;
 import dev.scyphoz.dappermap.DapperMap;
 import dev.scyphoz.dappermap.config.DapperMapConfig;
 import dev.scyphoz.dappermap.dynamic.DynamicAssetPublisher;
+import dev.scyphoz.dappermap.dynamic.DynamicMinimapHud;
+import dev.scyphoz.dappermap.dynamic.DynamicMinimapRenderer;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapSession;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapSettingsStore;
+import dev.scyphoz.dappermap.integration.NativeWorldMapIntegration;
+import dev.scyphoz.dappermap.util.DapperMapUtil;
+
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 /** Owns active player sessions and mediates inheritance/persistence of player and admin settings. */
 public class DapperMapSessionManager {
@@ -30,6 +40,7 @@ public class DapperMapSessionManager {
     private DynamicMinimapSettingsStore adminSettingsStore;
     private static final UUID ADMIN_DEFAULTS_ID = new UUID(0L, 1L);
 
+    /** Opens the settings files in the plugin's data folder. */
     public void setDataDirectory(Path dataDirectory) {
         this.settingsStore = new DynamicMinimapSettingsStore(dataDirectory);
         // Server defaults live in one file in the mod's data folder.
@@ -51,19 +62,20 @@ public class DapperMapSessionManager {
         Path legacyPlayers = legacyDir.resolve("players");
         Path legacyFile = legacyPlayers.resolve(ADMIN_DEFAULTS_ID + ".json");
         try {
-            if (!java.nio.file.Files.exists(legacyDir)) return; // Nothing to migrate (the usual case).
-            if (java.nio.file.Files.exists(legacyFile) && !java.nio.file.Files.exists(target)) {
-                java.nio.file.Files.createDirectories(dataDirectory);
-                java.nio.file.Files.move(legacyFile, target);
+            if (!Files.exists(legacyDir)) return; // Nothing to migrate (the usual case).
+            if (Files.exists(legacyFile) && !Files.exists(target)) {
+                Files.createDirectories(dataDirectory);
+                Files.move(legacyFile, target);
             }
             // Only removes the folders once they are empty (otherwise this throws and stops here).
-            java.nio.file.Files.deleteIfExists(legacyPlayers);
-            java.nio.file.Files.deleteIfExists(legacyDir);
-        } catch (java.io.IOException | RuntimeException ignored) {
+            Files.deleteIfExists(legacyPlayers);
+            Files.deleteIfExists(legacyDir);
+        } catch (IOException | RuntimeException ignored) {
             // Left as it was; the defaults still load from admin-defaults.json when present.
         }
     }
 
+    /** A player is ready in a world: starts their minimap, or lets a running one rebuild itself there. */
     public void showIfEnabledByDefault(PlayerRef playerRef, DapperMapConfig config) {
         DynamicMinimapSetting settings = this.getSettings(playerRef.getUuid(), config);
         DynamicMinimapSession running = this.sessionsByPlayer.get(playerRef.getUuid());
@@ -81,6 +93,7 @@ public class DapperMapSessionManager {
 
     }
 
+    /** Turns the player's minimap on or off and saves the choice; returns the new state. */
     public boolean toggle(PlayerRef playerRef, DapperMapConfig config) {
         DynamicMinimapSetting settings = this.getSettings(playerRef.getUuid(), config);
         settings.enabled = !settings.enabled;
@@ -112,6 +125,7 @@ public class DapperMapSessionManager {
         return this.settingsStore != null && this.settingsStore.hasStoredSettings(playerUuid);
     }
 
+    /** Remembers whether the admin page was opened from the player page, so closing it returns there. */
     public void setAdminPageOrigin(UUID playerUuid, boolean fromPlayerPage) {
         if (playerUuid == null) return;
         if (fromPlayerPage) this.adminPageFromPlayerPage.add(playerUuid);
@@ -135,6 +149,7 @@ public class DapperMapSessionManager {
                 : this.adminSettingsStore.get(ADMIN_DEFAULTS_ID, modDefaults).copy();
     }
 
+    /** Saves the defaults for players who haven't changed a setting themselves. */
     public void setAdminDefaults(DynamicMinimapSetting settings) {
         settings.normalize();
         if (this.adminSettingsStore != null) {
@@ -146,6 +161,7 @@ public class DapperMapSessionManager {
         }
     }
 
+    /** Puts the server defaults back to the mod's own and saves them. */
     public DynamicMinimapSetting resetAdminDefaults(DapperMapConfig config) {
         DynamicMinimapSetting settings = DynamicMinimapSetting.fromConfig(config);
         this.setAdminDefaults(settings);
@@ -156,16 +172,16 @@ public class DapperMapSessionManager {
      * Live settings preview: a settings page's draft, used as the player's live settings while
      * the page is open (see {@link #pushLive}). Never saved; dropped when the page closes.
      */
-    private final Map<UUID, DynamicMinimapSetting> previewDrafts = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<UUID, DynamicMinimapSetting> previewDrafts = new ConcurrentHashMap<>();
 
     /**
      * Starts a settings page's live preview: the player's live minimap keeps running while the
      * page is open and hands {@code listener} its state (world thread). Returns the current state
      * for the first render, or null when the player has no running minimap. World thread.
      */
-    public dev.scyphoz.dappermap.dynamic.DynamicMinimapRenderer.LiveSnapshot startLivePreview(UUID uuid,
-                                                                                              com.hypixel.hytale.server.core.universe.world.World world,
-                                                                                              java.util.function.Consumer<dev.scyphoz.dappermap.dynamic.DynamicMinimapRenderer.LiveSnapshot> listener) {
+    public DynamicMinimapRenderer.LiveSnapshot startLivePreview(UUID uuid,
+                                                                World world,
+                                                                Consumer<DynamicMinimapRenderer.LiveSnapshot> listener) {
         DynamicMinimapSession session = uuid == null ? null : this.sessionsByPlayer.get(uuid);
         if (session == null) return null;
         session.setPreviewListener(listener);
@@ -191,7 +207,7 @@ public class DapperMapSessionManager {
      * Ends a page's live preview (page closed, applied or cancelled): the live minimap goes back
      * to the player's saved settings. Ignored if another page took over the preview since.
      */
-    public void endLivePreview(UUID uuid, java.util.function.Consumer<dev.scyphoz.dappermap.dynamic.DynamicMinimapRenderer.LiveSnapshot> listener) {
+    public void endLivePreview(UUID uuid, Consumer<DynamicMinimapRenderer.LiveSnapshot> listener) {
         DynamicMinimapSession session = uuid == null ? null : this.sessionsByPlayer.get(uuid);
         if (session != null && session.previewListener() != listener) return; // Another page's preview.
         if (uuid != null) this.previewDrafts.remove(uuid);
@@ -200,6 +216,7 @@ public class DapperMapSessionManager {
         this.pushLive(uuid, session);
     }
 
+    /** Stores and saves a player's settings, and passes them to their running minimap. */
     public void setSettings(UUID playerUuid, DynamicMinimapSetting settings) {
         settings.normalize();
         if (playerUuid == null) return; // ConcurrentHashMap rejects null keys.
@@ -267,7 +284,7 @@ public class DapperMapSessionManager {
     public int[] liveSpeedCounts() {
         int[] counts = new int[4];
         for (DynamicMinimapSession session : this.sessionsByPlayer.values())
-            counts[dev.scyphoz.dappermap.util.DapperMapUtil.clamp(session.settings().updateSpeed,
+            counts[DapperMapUtil.clamp(session.settings().updateSpeed,
                     DynamicMinimapSetting.SPEED_FASTEST, DynamicMinimapSetting.SPEED_SLOWEST)]++;
         return counts;
     }
@@ -284,6 +301,7 @@ public class DapperMapSessionManager {
         return count;
     }
 
+    /** Stores a player's settings and starts or stops their minimap to match. */
     public void applySettings(PlayerRef playerRef, DynamicMinimapSetting settings) {
         this.setSettings(playerRef.getUuid(), settings);
         if (settings.enabled) {
@@ -315,6 +333,7 @@ public class DapperMapSessionManager {
         if (playerRef != null && this.settingsStore != null) this.settingsStore.prefetch(playerRef.getUuid());
     }
 
+    /** A player left: saves their settings, stops their minimap and forgets everything about them. */
     public void onDisconnect(PlayerRef playerRef) {
         if (playerRef != null) {
             UUID uuid = playerRef.getUuid();
@@ -322,7 +341,7 @@ public class DapperMapSessionManager {
             this.stop(uuid, false);
             // Settings-page previews record delivered assets even with the minimap off; drop them.
             DynamicAssetPublisher.clear(uuid);
-            dev.scyphoz.dappermap.integration.NativeWorldMapIntegration.forgetPlayer(uuid);
+            NativeWorldMapIntegration.forgetPlayer(uuid);
             // Drop every cached copy so the next join re-reads from disk, or re-derives from
             // the admin defaults as they stand at that moment.
             this.settingsByPlayer.remove(uuid);
@@ -334,10 +353,6 @@ public class DapperMapSessionManager {
             }
         }
 
-    }
-
-    public void stopAll() {
-        this.stopAll(false);
     }
 
     /** A player left a world: hide their minimap during the transition (see DynamicMinimapSession). */
@@ -358,8 +373,8 @@ public class DapperMapSessionManager {
             if (removeHuds) {
                 try {
                     var handler = session.playerRef().getPacketHandler();
-                    if (handler != null) handler.writeNoCache(new com.hypixel.hytale.protocol.packets.interface_.CustomHud(
-                            dev.scyphoz.dappermap.dynamic.DynamicMinimapHud.KEY, 0, true, null));
+                    if (handler != null) handler.writeNoCache(new CustomHud(
+                            DynamicMinimapHud.KEY, 0, true, null));
                 } catch (RuntimeException ignored) { } // Player already gone.
             }
         }
@@ -377,6 +392,7 @@ public class DapperMapSessionManager {
         if (this.adminSettingsStore != null) this.adminSettingsStore.shutdown();
     }
 
+    /** Starts a new session for a player, ending any earlier one. */
     private void start(PlayerRef playerRef, DynamicMinimapSetting settings) {
         UUID uuid = playerRef.getUuid();
         DynamicMinimapSession oldSession = this.sessionsByPlayer.remove(uuid);
@@ -391,6 +407,7 @@ public class DapperMapSessionManager {
         session.start();
     }
 
+    /** Ends a player's session, if there is one. */
     private void stop(UUID uuid, boolean removeHud) {
         DynamicMinimapSession session = this.sessionsByPlayer.remove(uuid);
         if (session != null) {

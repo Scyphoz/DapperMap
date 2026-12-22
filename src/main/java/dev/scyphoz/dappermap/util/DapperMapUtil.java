@@ -2,16 +2,41 @@ package dev.scyphoz.dappermap.util;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.hypixel.hytale.logger.HytaleLogger;
+import com.hypixel.hytale.logger.sentry.SkipSentryException;
+import com.hypixel.hytale.protocol.Color;
 import com.hypixel.hytale.server.core.asset.common.CommonAsset;
 import com.hypixel.hytale.server.core.asset.common.CommonAssetRegistry;
+import com.hypixel.hytale.server.core.modules.i18n.I18nModule;
+import com.hypixel.hytale.server.core.universe.PlayerRef;
+
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
+import java.awt.image.ColorModel;
+import java.awt.image.DataBuffer;
+import java.awt.image.DataBufferByte;
+import java.awt.image.DataBufferInt;
+import java.awt.image.DirectColorModel;
 import java.awt.image.IndexColorModel;
+import java.awt.image.MultiPixelPackedSampleModel;
+import java.awt.image.PixelInterleavedSampleModel;
+import java.awt.image.Raster;
+import java.awt.image.SampleModel;
+import java.awt.image.SinglePixelPackedSampleModel;
+import java.awt.image.WritableRaster;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -21,12 +46,19 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Level;
+import java.util.zip.CRC32;
+import java.util.zip.Deflater;
+import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
+import javax.imageio.ImageWriteParam;
+import javax.imageio.ImageWriter;
 import javax.imageio.stream.MemoryCacheImageOutputStream;
 
 /**
- * Small helpers shared across DapperMap. Each one previously existed as a private copy in two
- * or more classes; keeping a single version here means a fix or optimisation lands everywhere.
+ * Small helpers shared across DapperMap. Each one is used by two or more classes, so a fix or
+ * optimisation made here lands everywhere.
  * Every static method is thread-safe; {@link ScanCache} instances belong to one thread.
  */
 public final class DapperMapUtil {
@@ -226,7 +258,7 @@ public final class DapperMapUtil {
 
     /** PNG bytes through ImageIO at the configured deflate level, or null on failure. */
     private static byte[] encodePngImageIO(BufferedImage image, int initialCapacity) {
-        javax.imageio.ImageWriter writer = null;
+        ImageWriter writer = null;
         try {
             var writers = ImageIO.getImageWritersByFormatName("png");
             if (!writers.hasNext()) return null;
@@ -234,11 +266,11 @@ public final class DapperMapUtil {
             ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(256, initialCapacity));
             try (var stream = new MemoryCacheImageOutputStream(out)) {
                 writer.setOutput(stream);
-                javax.imageio.ImageWriteParam param = writer.getDefaultWriteParam();
+                ImageWriteParam param = writer.getDefaultWriteParam();
                 // Java's PNG writer uses deflate level 9 - round(quality * 9).
-                param.setCompressionMode(javax.imageio.ImageWriteParam.MODE_EXPLICIT);
+                param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
                 param.setCompressionQuality((9 - pngCompression) / 9.0F);
-                writer.write(null, new javax.imageio.IIOImage(image, null, null), param);
+                writer.write(null, new IIOImage(image, null, null), param);
             }
             return out.toByteArray();
         } catch (Exception ignored) {
@@ -326,7 +358,7 @@ public final class DapperMapUtil {
             }
 
             // Image data: each scanline is filter byte 0 (None) followed by the packed indices.
-            java.util.zip.Deflater deflater = new java.util.zip.Deflater(clamp(level, 1, 9));
+            Deflater deflater = new Deflater(clamp(level, 1, 9));
             try {
                 byte[] scanline = new byte[stride + 1];
                 byte[] idat = new byte[IDAT_CHUNK];
@@ -360,17 +392,17 @@ public final class DapperMapUtil {
          * bytes), else null.
          */
         private static byte[] packedIndices(BufferedImage image, int bits, int stride) {
-            java.awt.image.WritableRaster raster = image.getRaster();
+            WritableRaster raster = image.getRaster();
             if (raster.getMinX() != 0 || raster.getMinY() != 0
                     || raster.getSampleModelTranslateX() != 0 || raster.getSampleModelTranslateY() != 0
                     || raster.getNumBands() != 1) return null;
-            if (!(raster.getDataBuffer() instanceof java.awt.image.DataBufferByte buffer)
+            if (!(raster.getDataBuffer() instanceof DataBufferByte buffer)
                     || buffer.getNumBanks() != 1 || buffer.getOffset() != 0) return null;
-            java.awt.image.SampleModel model = raster.getSampleModel();
-            if (model instanceof java.awt.image.MultiPixelPackedSampleModel packed) {
+            SampleModel model = raster.getSampleModel();
+            if (model instanceof MultiPixelPackedSampleModel packed) {
                 if (packed.getPixelBitStride() != bits || packed.getScanlineStride() != stride
                         || packed.getDataBitOffset() != 0) return null;
-            } else if (model instanceof java.awt.image.PixelInterleavedSampleModel interleaved) {
+            } else if (model instanceof PixelInterleavedSampleModel interleaved) {
                 if (bits != 8 || interleaved.getPixelStride() != 1 || interleaved.getScanlineStride() != stride
                         || interleaved.getBandOffsets()[0] != 0) return null;
             } else {
@@ -389,13 +421,13 @@ public final class DapperMapUtil {
 
         /** One PNG chunk: length, type, data, CRC-32 of type and data. */
         private static void chunk(ByteArrayOutputStream out, String type, byte[] data, int length) {
-            byte[] typeBytes = type.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            byte[] typeBytes = type.getBytes(StandardCharsets.US_ASCII);
             byte[] number = new byte[4];
             putInt(number, 0, length);
             out.writeBytes(number);
             out.writeBytes(typeBytes);
             out.write(data, 0, length);
-            java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+            CRC32 crc = new CRC32();
             crc.update(typeBytes);
             crc.update(data, 0, length);
             putInt(number, 0, (int)crc.getValue());
@@ -414,7 +446,7 @@ public final class DapperMapUtil {
                 for (int bits : new int[]{1, 2, 4, 8}) {
                     int entries = Math.min(1 << bits, colours.length);
                     var model = new IndexColorModel(bits, entries, colours, 0, true, -1,
-                            java.awt.image.DataBuffer.TYPE_BYTE);
+                            DataBuffer.TYPE_BYTE);
                     BufferedImage image = new BufferedImage(37, 5,
                             bits == 8 ? BufferedImage.TYPE_BYTE_INDEXED : BufferedImage.TYPE_BYTE_BINARY, model);
                     var raster = image.getRaster();
@@ -422,7 +454,7 @@ public final class DapperMapUtil {
                         for (int x = 0; x < 37; x++) raster.setSample(x, y, 0, (x * 7 + y * 3) % entries);
                     byte[] png = encode(image, 256, DEFAULT_PNG_COMPRESSION);
                     if (png == null) return false;
-                    BufferedImage decoded = ImageIO.read(new java.io.ByteArrayInputStream(png));
+                    BufferedImage decoded = ImageIO.read(new ByteArrayInputStream(png));
                     if (decoded == null) return false;
                     for (int y = 0; y < 5; y++)
                         for (int x = 0; x < 37; x++)
@@ -439,16 +471,16 @@ public final class DapperMapUtil {
     public static BufferedImage decodeImage(byte[] bytes) {
         if (bytes == null || bytes.length == 0) return null;
         try {
-            return ImageIO.read(new java.io.ByteArrayInputStream(bytes));
+            return ImageIO.read(new ByteArrayInputStream(bytes));
         } catch (Exception ignored) {
             return null;
         }
     }
 
     /** Graphics for {@code image} with anti-aliasing on; the caller disposes it. */
-    public static java.awt.Graphics2D antialiased(BufferedImage image) {
-        java.awt.Graphics2D graphics = image.createGraphics();
-        graphics.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
+    public static Graphics2D antialiased(BufferedImage image) {
+        Graphics2D graphics = image.createGraphics();
+        graphics.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
         return graphics;
     }
 
@@ -458,15 +490,27 @@ public final class DapperMapUtil {
      */
     public static int[] backingArgb(BufferedImage image) {
         if (image.getType() != BufferedImage.TYPE_INT_ARGB) return null;
-        java.awt.image.WritableRaster raster = image.getRaster();
+        WritableRaster raster = image.getRaster();
         if (raster.getMinX() != 0 || raster.getMinY() != 0
                 || raster.getSampleModelTranslateX() != 0 || raster.getSampleModelTranslateY() != 0) return null;
-        if (!(raster.getDataBuffer() instanceof java.awt.image.DataBufferInt buffer)
+        if (!(raster.getDataBuffer() instanceof DataBufferInt buffer)
                 || buffer.getNumBanks() != 1 || buffer.getOffset() != 0) return null;
-        if (!(raster.getSampleModel() instanceof java.awt.image.SinglePixelPackedSampleModel model)
+        if (!(raster.getSampleModel() instanceof SinglePixelPackedSampleModel model)
                 || model.getScanlineStride() != image.getWidth()) return null;
         int[] data = buffer.getData();
         return data.length >= image.getWidth() * image.getHeight() ? data : null;
+    }
+
+    /**
+     * An ARGB image that uses {@code pixels} (row order, exactly width x height) as its own storage, so
+     * nothing is copied. Don't change the array while the image is in use.
+     */
+    public static BufferedImage wrapArgb(int[] pixels, int width, int height) {
+        if (pixels.length != width * height) throw new IllegalArgumentException("Pixel count doesn't match the size");
+        DirectColorModel model = (DirectColorModel) ColorModel.getRGBdefault();
+        WritableRaster raster = Raster.createPackedRaster(
+                new DataBufferInt(pixels, pixels.length), width, height, width, model.getMasks(), null);
+        return new BufferedImage(model, raster, false, null);
     }
 
     /** All pixels as ARGB in row order: the backing array when possible (treat as read-only), else a copy. */
@@ -516,16 +560,14 @@ public final class DapperMapUtil {
                 int b = (argb & 0xFF) * tintB / 255;
                 pixels[i] = (argb & 0xFF000000) | (r << 16) | (g << 8) | b;
             }
-            BufferedImage tinted = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-            tinted.setRGB(0, 0, width, height, pixels, 0, width);
-            return encodePng(tinted, 2048);
+            return encodePng(wrapArgb(pixels, width, height), 2048);
         } catch (RuntimeException ignored) {
             return null;
         }
     }
 
     /** RGB (0xRRGGBB) of a protocol colour, as sent by tint components and the colour picker. */
-    public static int rgb(com.hypixel.hytale.protocol.Color colour) {
+    public static int rgb(Color colour) {
         return (Byte.toUnsignedInt(colour.red) << 16) | (Byte.toUnsignedInt(colour.green) << 8)
                 | Byte.toUnsignedInt(colour.blue);
     }
@@ -535,11 +577,11 @@ public final class DapperMapUtil {
     // ------------------------------------------------------------------------------------
 
     /** DapperMap's one logger (every class logs through the helpers below). */
-    private static final com.hypixel.hytale.logger.HytaleLogger LOGGER = com.hypixel.hytale.logger.HytaleLogger.get("DapperMap");
+    private static final HytaleLogger LOGGER = HytaleLogger.get("DapperMap");
     /** Keys already logged by {@link #logInfoOnce}; bounded, so a flood of new keys stops logging. */
     private static final Set<String> LOGGED_ONCE = ConcurrentHashMap.newKeySet();
-    private static final java.util.concurrent.ConcurrentHashMap<String, Long> FAILURES_LOGGED = new java.util.concurrent.ConcurrentHashMap<>();
-    private static final java.util.concurrent.atomic.AtomicLong FAILURES = new java.util.concurrent.atomic.AtomicLong();
+    private static final ConcurrentHashMap<String, Long> FAILURES_LOGGED = new ConcurrentHashMap<>();
+    private static final AtomicLong FAILURES = new AtomicLong();
 
     /**
      * Logs an unexpected failure caught in a hot path, with its stack, at most once a minute per
@@ -554,9 +596,8 @@ public final class DapperMapUtil {
         long now = System.currentTimeMillis();
         Long last = FAILURES_LOGGED.get(key);
         if (last != null && now - last < 60_000L) return;
-        if (FAILURES_LOGGED.size() >= 256) FAILURES_LOGGED.clear(); // Bounded; only affects muting.
-        FAILURES_LOGGED.put(key, now);
-        LOGGER.at(java.util.logging.Level.WARNING).withCause(failure).log(
+        putBounded(FAILURES_LOGGED, key, now, 256); // Bounded; only affects muting.
+        LOGGER.at(Level.WARNING).withCause(failure).log(
                 "DapperMap: %s failed (repeats of this error are muted for 60 s)", where);
     }
 
@@ -565,7 +606,7 @@ public final class DapperMapUtil {
 
     /** Logs an information line as it is (no formatting). */
     public static void logInfo(String message) {
-        LOGGER.at(java.util.logging.Level.INFO).log(message);
+        LOGGER.at(Level.INFO).log(message);
     }
 
     /**
@@ -574,7 +615,7 @@ public final class DapperMapUtil {
      */
     public static void logInfoOnce(String key, String format, Object... args) {
         if (LOGGED_ONCE.size() < 512 && LOGGED_ONCE.add(key)) {
-            LOGGER.at(java.util.logging.Level.INFO).logVarargs(format, args);
+            LOGGER.at(Level.INFO).logVarargs(format, args);
         }
     }
 
@@ -584,7 +625,7 @@ public final class DapperMapUtil {
      */
     public static boolean isStoppedWorld(Throwable failure) {
         return failure instanceof IllegalThreadStateException
-                || (failure instanceof com.hypixel.hytale.logger.sentry.SkipSentryException
+                || (failure instanceof SkipSentryException
                 && failure.getCause() instanceof IllegalThreadStateException);
     }
 
@@ -731,14 +772,14 @@ public final class DapperMapUtil {
         private Lang(Map<String, String> messages) { this.messages = messages; }
 
         /** Text in this player's current language (en-US when unknown). */
-        public static Lang of(com.hypixel.hytale.server.core.universe.PlayerRef player) {
+        public static Lang of(PlayerRef player) {
             return of(player == null ? null : player.getLanguage());
         }
 
         /** Text in {@code language} (a Hytale locale such as "fr-FR"; null means en-US). */
         public static Lang of(String language) {
             try {
-                var i18n = com.hypixel.hytale.server.core.modules.i18n.I18nModule.get();
+                var i18n = I18nModule.get();
                 if (i18n == null) return ENGLISH;
                 Map<String, String> messages = i18n.getMessages(language == null || language.isBlank() ? "en-US" : language);
                 return messages == null || messages.isEmpty() ? ENGLISH : new Lang(messages);
@@ -782,7 +823,7 @@ public final class DapperMapUtil {
      */
     public static final class LocalTimeZones {
         /** One region: command name, timezone id and the English label shown after its UTC offset. */
-        public record Zone(String slug, String zoneId, String label, java.time.ZoneId zone) { }
+        public record Zone(String slug, String zoneId, String label, ZoneId zone) { }
 
         private static final Zone[] ZONES;
         private static final String[] SLUGS;
@@ -847,9 +888,9 @@ public final class DapperMapUtil {
             ZONES = new Zone[table.length];
             SLUGS = new String[table.length];
             for (int i = 0; i < table.length; i++) {
-                java.time.ZoneId zone;
-                try { zone = java.time.ZoneId.of(table[i][1]); }
-                catch (RuntimeException unknown) { zone = java.time.ZoneOffset.UTC; } // Old timezone data: show UTC rather than fail.
+                ZoneId zone;
+                try { zone = ZoneId.of(table[i][1]); }
+                catch (RuntimeException unknown) { zone = ZoneOffset.UTC; } // Old timezone data: show UTC rather than fail.
                 ZONES[i] = new Zone(table[i][0], table[i][1], table[i][2], zone);
                 SLUGS[i] = table[i][0];
             }
@@ -877,7 +918,7 @@ public final class DapperMapUtil {
 
         /** The region's offset from UTC in seconds at {@code epochMs} (changes with daylight saving). */
         public static int offsetSeconds(int index, long epochMs) {
-            return at(index).zone.getRules().getOffset(java.time.Instant.ofEpochMilli(epochMs)).getTotalSeconds();
+            return at(index).zone.getRules().getOffset(Instant.ofEpochMilli(epochMs)).getTotalSeconds();
         }
 
         /** "UTC", "UTC+10:30", "UTC-5" for an offset in seconds. */
@@ -896,7 +937,7 @@ public final class DapperMapUtil {
             Integer[] order = new Integer[ZONES.length];
             int[] offsets = new int[ZONES.length];
             for (int i = 0; i < ZONES.length; i++) { order[i] = i; offsets[i] = offsetSeconds(i, epochMs); }
-            java.util.Arrays.sort(order, (a, b) -> offsets[a] != offsets[b] ? Integer.compare(offsets[a], offsets[b])
+            Arrays.sort(order, (a, b) -> offsets[a] != offsets[b] ? Integer.compare(offsets[a], offsets[b])
                     : a == 0 ? -1 : b == 0 ? 1 : ZONES[a].label.compareTo(ZONES[b].label)); // UTC first at +0.
             int[] out = new int[order.length];
             for (int i = 0; i < out.length; i++) out[i] = order[i];

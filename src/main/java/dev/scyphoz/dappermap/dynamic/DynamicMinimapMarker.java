@@ -1,6 +1,7 @@
 package dev.scyphoz.dappermap.dynamic;
 
 import java.awt.Color;
+import java.util.Objects;
 
 /** Immutable world-space marker description consumed by the session's HUD projection step. */
 public final class DynamicMinimapMarker {
@@ -42,6 +43,7 @@ public final class DynamicMinimapMarker {
         this(x, z, color, size, style, assetPath, clampToEdge, threat, player, creature, memory, 100);
     }
 
+    /** Used by the named factory methods below, which set the right flags for each kind of marker. */
     private DynamicMinimapMarker(double x, double z, Color color, int size, Style style, String assetPath,
                                  boolean clampToEdge, boolean threat, boolean player, boolean creature,
                                  boolean memory, int heightPercent) {
@@ -134,6 +136,7 @@ public final class DynamicMinimapMarker {
         return new DynamicMinimapMarker(x, z, color, size, Style.PLAYER, iconKey, false, false, true, false, false);
     }
 
+    /** A BetterMap waypoint; held at the map edge when it is off the map. */
     public static DynamicMinimapMarker betterMap(
             double x,
             double z,
@@ -144,6 +147,7 @@ public final class DynamicMinimapMarker {
         return new DynamicMinimapMarker(x, z, color, size, Style.BETTERMAP, assetPath, true, false, false, false, false);
     }
 
+    /** A Hytale world-map marker; held at the map edge when it is off the map. */
     public static DynamicMinimapMarker nativeWorldMap(
             double x,
             double z,
@@ -162,25 +166,25 @@ public final class DynamicMinimapMarker {
                 && size == marker.size && style == marker.style && clampToEdge == marker.clampToEdge
                 && threat == marker.threat && player == marker.player && creature == marker.creature
                 && memory == marker.memory && heightPercent == marker.heightPercent
-                && java.util.Objects.equals(color, marker.color)
-                && java.util.Objects.equals(assetPath, marker.assetPath)
-                && alertMs == marker.alertMs && java.util.Objects.equals(alertId, marker.alertId)
-                && java.util.Objects.equals(alertLook, marker.alertLook);
+                && Objects.equals(color, marker.color)
+                && Objects.equals(assetPath, marker.assetPath)
+                && alertMs == marker.alertMs && Objects.equals(alertId, marker.alertId)
+                && Objects.equals(alertLook, marker.alertLook);
     }
 
     @Override public int hashCode() {
         int hash = 31 + Double.hashCode(x);
         hash = 31 * hash + Double.hashCode(z);
-        hash = 31 * hash + java.util.Objects.hashCode(color);
+        hash = 31 * hash + Objects.hashCode(color);
         hash = 31 * hash + size;
-        hash = 31 * hash + java.util.Objects.hashCode(style);
-        hash = 31 * hash + java.util.Objects.hashCode(assetPath);
+        hash = 31 * hash + Objects.hashCode(style);
+        hash = 31 * hash + Objects.hashCode(assetPath);
         hash = 31 * hash + Boolean.hashCode(threat);
         hash = 31 * hash + Boolean.hashCode(player);
         hash = 31 * hash + Boolean.hashCode(creature);
         hash = 31 * hash + Boolean.hashCode(memory);
         hash = 31 * hash + heightPercent;
-        hash = 31 * hash + java.util.Objects.hashCode(alertId);
+        hash = 31 * hash + Objects.hashCode(alertId);
         return 31 * hash + Boolean.hashCode(clampToEdge);
     }
 

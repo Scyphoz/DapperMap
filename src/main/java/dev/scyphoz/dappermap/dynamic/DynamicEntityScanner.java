@@ -1,24 +1,45 @@
 package dev.scyphoz.dappermap.dynamic;
 
 import com.google.gson.*;
+import com.hypixel.hytale.builtin.adventure.memories.MemoriesPlugin;
+import com.hypixel.hytale.builtin.adventure.memories.memories.Memory;
+import com.hypixel.hytale.builtin.adventure.memories.memories.npc.NPCMemory;
+import com.hypixel.hytale.component.ArchetypeChunk;
+import com.hypixel.hytale.component.CommandBuffer;
 import com.hypixel.hytale.component.ComponentAccessor;
+import com.hypixel.hytale.component.ComponentRegistryProxy;
 import com.hypixel.hytale.component.Ref;
 import com.hypixel.hytale.component.Store;
+import com.hypixel.hytale.component.SystemGroup;
+import com.hypixel.hytale.component.query.Query;
+import com.hypixel.hytale.component.spatial.SpatialResource;
+import com.hypixel.hytale.component.spatial.SpatialStructure;
+import com.hypixel.hytale.component.system.tick.TickingSystem;
+import com.hypixel.hytale.protocol.GameMode;
 import com.hypixel.hytale.server.core.asset.type.attitude.Attitude;
 import com.hypixel.hytale.server.core.entity.entities.Player;
+import com.hypixel.hytale.server.core.entity.entities.player.HiddenPlayersManager;
+import com.hypixel.hytale.server.core.modules.entity.EntityModule;
+import com.hypixel.hytale.server.core.modules.entity.component.HiddenFromAdventurePlayers;
 import com.hypixel.hytale.server.core.modules.entity.component.Spectating;
 import com.hypixel.hytale.server.core.modules.entity.component.TransformComponent;
+import com.hypixel.hytale.server.core.modules.entity.damage.Damage;
+import com.hypixel.hytale.server.core.modules.entity.damage.DamageEventSystem;
+import com.hypixel.hytale.server.core.modules.entity.damage.DamageModule;
+import com.hypixel.hytale.server.core.modules.entity.damage.DeathComponent;
+import com.hypixel.hytale.server.core.modules.entity.damage.DeathSystems;
+import com.hypixel.hytale.server.core.modules.entity.player.PlayerSettings;
 import com.hypixel.hytale.server.core.universe.PlayerRef;
 import com.hypixel.hytale.server.core.universe.world.storage.EntityStore;
 import com.hypixel.hytale.server.npc.NPCPlugin;
 import com.hypixel.hytale.server.npc.asset.builder.BuilderInfo;
 import com.hypixel.hytale.server.npc.asset.builder.BuilderManager;
+import com.hypixel.hytale.server.npc.components.NPCComponent;
 import com.hypixel.hytale.server.npc.corecomponents.combat.ActionAttack;
 import com.hypixel.hytale.server.npc.corecomponents.combat.BodyMotionCharge;
 import com.hypixel.hytale.server.npc.corecomponents.movement.BodyMotionFind;
 import com.hypixel.hytale.server.npc.corecomponents.movement.BodyMotionMaintainDistance;
 import com.hypixel.hytale.server.npc.corecomponents.movement.BodyMotionMoveAway;
-import com.hypixel.hytale.server.npc.components.NPCComponent;
 import com.hypixel.hytale.server.npc.instructions.Action;
 import com.hypixel.hytale.server.npc.instructions.ActionList;
 import com.hypixel.hytale.server.npc.instructions.BodyMotion;
@@ -31,7 +52,13 @@ import com.hypixel.hytale.server.npc.role.support.StateSupport;
 import com.hypixel.hytale.server.npc.role.support.WorldSupport;
 import com.hypixel.hytale.server.npc.util.IAnnotatedComponent;
 import com.hypixel.hytale.server.npc.util.IAnnotatedComponentCollection;
+import dev.scyphoz.dappermap.integration.NativeWorldMapIntegration;
+import dev.scyphoz.dappermap.util.DapperMapUtil;
+import org.joml.Vector3d;
+import org.joml.Vector3dc;
+
 import java.awt.Color;
+import java.io.IOException;
 import java.io.Reader;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
@@ -41,9 +68,10 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
-import org.joml.Vector3d;
+import java.util.function.Predicate;
+import java.util.regex.Pattern;
+
 import static dev.scyphoz.dappermap.dynamic.DynamicMinimapColours.Key.*;
-import dev.scyphoz.dappermap.util.DapperMapUtil;
 import static dev.scyphoz.dappermap.util.DapperMapUtil.jsonAny;
 import static dev.scyphoz.dappermap.util.DapperMapUtil.jsonDisabled;
 import static dev.scyphoz.dappermap.util.DapperMapUtil.jsonObject;
@@ -77,7 +105,7 @@ public final class DynamicEntityScanner {
         boolean hostileOnly = settings.hostileCreaturesOnly;
         NearestNpcs creatures = settings.showEntities
                 ? new NearestNpcs(settings.creatureMarkerLimit, hostileOnly, playerX, playerZ) : null;
-        double verticalRange = settings.limitMobHeight ? (double)settings.mobVerticalRange : (double)0.0F;
+        double verticalRange = settings.limitMobHeight ? settings.mobVerticalRange : 0.0D;
         // Critter Markers: passive (flee-only) ground and/or flying critters to leave out (bits, 0 = none).
         int hiddenCritters = settings.critterFilter;
         // Creatures Hytale hides from this viewer (HiddenFromAdventurePlayers) stay off the minimap too.
@@ -100,9 +128,9 @@ public final class DynamicEntityScanner {
                     // until its corpse is removed after the death animation, and hidden creatures
                     // are not sent to this viewer at all; neither gets a marker or a marker slot.
                     var archetype = store.getArchetype(npcRef);
-                    if (archetype.contains(com.hypixel.hytale.server.core.modules.entity.damage.DeathComponent.getComponentType())
+                    if (archetype.contains(DeathComponent.getComponentType())
                             || viewerHidesMarked && archetype.contains(
-                            com.hypixel.hytale.server.core.modules.entity.component.HiddenFromAdventurePlayers.getComponentType())) continue;
+                            HiddenFromAdventurePlayers.getComponentType())) continue;
                     // Hidden critters are dropped before the nearest-first limit (they never use a
                     // marker slot) and need no threat check: flee-only creatures can't attack.
                     // One cached per-role lookup; a role still loading shows until it is known.
@@ -119,7 +147,7 @@ public final class DynamicEntityScanner {
             boolean useIcons = settings.creatureIcons && icons != null;
             int iconSize = DynamicCreatureIcons.markerSize(settings); // Grows with map size (20-32 units).
             int shown = 0;
-            // E2: this world's per-tick store of viewer-independent creature reads (null = read directly).
+            // This world's per-tick store of viewer-independent creature reads (null = read directly).
             SharedReads shared = threats == null ? null : SharedReads.forScan(store);
             // Uncollected memories: one viewer read per scan; skipped entirely when none can be pending.
             boolean checkMemories = memories != null && memories.begin(store, playerRef, now);
@@ -154,7 +182,7 @@ public final class DynamicEntityScanner {
                     shown++;
                 } catch (RuntimeException ignored) { }
             }
-            // E3: hostile-only pool members past the break keep their cached entries (map moves
+            // Hostile-only pool members past the break keep their cached entries (map moves
             // only, no ECS reads), so crossing the cut-off does not force fresh classifications.
             for (; index < pool.size(); index++) {
                 Ref<EntityStore> ref = pool.get(index).ref();
@@ -190,9 +218,9 @@ public final class DynamicEntityScanner {
     private static boolean hidesMarkedEntities(Store<EntityStore> store, Ref<EntityStore> viewer) {
         try {
             Player player = store.getComponent(viewer, Player.getComponentType());
-            if (player != null && player.getGameMode() == com.hypixel.hytale.protocol.GameMode.Adventure) return true;
+            if (player != null && player.getGameMode() == GameMode.Adventure) return true;
             var playerSettings = store.getComponent(viewer,
-                    com.hypixel.hytale.server.core.modules.entity.player.PlayerSettings.getComponentType());
+                    PlayerSettings.getComponentType());
             return playerSettings != null && !playerSettings.showEntityMarkers();
         } catch (RuntimeException | LinkageError ignored) {
             return false;
@@ -231,7 +259,7 @@ public final class DynamicEntityScanner {
                 PlayerRef ref = store.getComponent(other, PlayerRef.getComponentType());
                 if (!visibility.visible(ref, store.getComponent(other, Spectating.getComponentType()) != null)) continue;
                 // Dead (death screen): no marker until they respawn.
-                if (store.getComponent(other, com.hypixel.hytale.server.core.modules.entity.damage.DeathComponent.getComponentType()) != null) continue;
+                if (store.getComponent(other, DeathComponent.getComponentType()) != null) continue;
                 boolean attacking = attacked && PlayerAttacks.isAttacking(visibility.viewer, ref.getUuid(), now);
                 Color colour = attacking ? attackingColour : playerColour;
                 markers.add(useIcons
@@ -252,16 +280,16 @@ public final class DynamicEntityScanner {
      * NativeWorldMapIntegration.PlayerMapRules). Built once per scan so per-player checks stay cheap.
      */
     static final class PlayerVisibility {
-        private final java.util.UUID viewer;
-        private final com.hypixel.hytale.server.core.entity.entities.player.HiddenPlayersManager hidden;
+        private final UUID viewer;
+        private final HiddenPlayersManager hidden;
         private final boolean viewerSpectating;
         /** World-map player privacy (map filter, BetterMap Hide Players / radar); OPEN = none. */
-        private final dev.scyphoz.dappermap.integration.NativeWorldMapIntegration.PlayerMapRules mapRules;
+        private final NativeWorldMapIntegration.PlayerMapRules mapRules;
 
-        private PlayerVisibility(java.util.UUID viewer,
-                                 com.hypixel.hytale.server.core.entity.entities.player.HiddenPlayersManager hidden,
+        private PlayerVisibility(UUID viewer,
+                                 HiddenPlayersManager hidden,
                                  boolean viewerSpectating,
-                                 dev.scyphoz.dappermap.integration.NativeWorldMapIntegration.PlayerMapRules mapRules) {
+                                 NativeWorldMapIntegration.PlayerMapRules mapRules) {
             this.viewer = viewer; this.hidden = hidden; this.viewerSpectating = viewerSpectating; this.mapRules = mapRules;
         }
 
@@ -273,7 +301,7 @@ public final class DynamicEntityScanner {
                 PlayerRef viewer = store.getComponent(viewerRef, PlayerRef.getComponentType());
                 if (viewer == null) return null; // Cannot evaluate privacy: fail closed.
                 // The same player privacy the world map applies (incl. BetterMap's), once per scan.
-                var mapRules = dev.scyphoz.dappermap.integration.NativeWorldMapIntegration.playerMapRules(
+                var mapRules = NativeWorldMapIntegration.playerMapRules(
                         world, store.getComponent(viewerRef, Player.getComponentType()), viewer);
                 if (mapRules.none()) return null; // The world map shows no players: skip the player scan.
                 return new PlayerVisibility(viewer.getUuid(), viewer.getHiddenPlayersManager(),
@@ -283,6 +311,7 @@ public final class DynamicEntityScanner {
             }
         }
 
+        /** True when the viewer may see this player on the minimap (see {@link #forViewer}). */
         boolean visible(PlayerRef other, boolean otherSpectating) {
             if (other == null || other.getUuid() == null || other.getUuid().equals(this.viewer)) return false;
             if (otherSpectating && !this.viewerSpectating) return false;
@@ -331,15 +360,15 @@ public final class DynamicEntityScanner {
             this.active = false;
             if (!available) return false;
             try {
-                var plugin = com.hypixel.hytale.builtin.adventure.memories.MemoriesPlugin.get();
+                var plugin = MemoriesPlugin.get();
                 var type = plugin == null ? null : plugin.getPlayerMemoriesComponentType();
                 if (type == null) return false;
                 Player player = store.getComponent(viewer, Player.getComponentType());
-                if (player == null || player.getGameMode() != com.hypixel.hytale.protocol.GameMode.Adventure) return false;
+                if (player == null || player.getGameMode() != GameMode.Adventure) return false;
                 var memories = store.getComponent(viewer, type);
                 if (memories == null || memories.getMemoriesCapacity() <= 0) return false;
                 // Carried list: an unmodifiable view; rebuild the ids only when it changed size.
-                Set<com.hypixel.hytale.builtin.adventure.memories.memories.Memory> held = memories.getRecordedMemories();
+                Set<Memory> held = memories.getRecordedMemories();
                 boolean changed = memories != this.carriedSource || held.size() != this.carriedSize;
                 if (changed) {
                     this.carried = idsOf(held);
@@ -384,26 +413,25 @@ public final class DynamicEntityScanner {
                 if (role == null) return null; // Not cached: the role may still be loading.
                 String override = role.isMemory() ? role.getMemoriesNameOverride() : null;
                 id = !role.isMemory() ? "" : override != null && !override.isEmpty() ? override : roleName;
-                if (ROLE_MEMORY.size() >= ROLE_CACHE_MAX) ROLE_MEMORY.clear();
-                ROLE_MEMORY.put(roleName, id);
+                DapperMapUtil.putBounded(ROLE_MEMORY, roleName, id, ROLE_CACHE_MAX);
             }
             return id.isEmpty() ? null : id;
         }
 
         /** Copies the server-wide handed-in ids (the plugin copies its set under its own read lock). */
         private static synchronized void refreshRecorded(
-                com.hypixel.hytale.builtin.adventure.memories.MemoriesPlugin plugin, long now) {
+                MemoriesPlugin plugin, long now) {
             if (now == recordedAt) return; // Another viewer refreshed it this same moment.
             recorded = idsOf(plugin.getRecordedMemories());
             recordedAt = now;
         }
 
         /** NPC memory ids in a set of memories (other memory kinds are ignored). */
-        private static Set<String> idsOf(Collection<com.hypixel.hytale.builtin.adventure.memories.memories.Memory> memories) {
+        private static Set<String> idsOf(Collection<Memory> memories) {
             if (memories.isEmpty()) return Set.of();
             HashSet<String> ids = new HashSet<>(memories.size() * 2);
             for (var memory : memories) {
-                if (memory instanceof com.hypixel.hytale.builtin.adventure.memories.memories.npc.NPCMemory npcMemory
+                if (memory instanceof NPCMemory npcMemory
                         && npcMemory.getId() != null) ids.add(npcMemory.getId());
             }
             return ids;
@@ -426,25 +454,26 @@ public final class DynamicEntityScanner {
         private PlayerAttacks() { }
 
         /** Registers the damage and death systems; called once from plugin setup. */
-        public static void register(com.hypixel.hytale.component.ComponentRegistryProxy<EntityStore> registry) {
+        public static void register(ComponentRegistryProxy<EntityStore> registry) {
             registry.registerSystem(new HitSystem());
             registry.registerSystem(new DeathSystem());
             registry.registerSystem(new SharedReads.TickSystem());
         }
 
+        /** Remembers that one player hit another, so the attacker is shown as attacking. */
         static void recordHit(UUID victim, UUID attacker, long now) {
             var attackers = HITS.computeIfAbsent(victim, ignored -> new ConcurrentHashMap<>());
-            attackers.values().removeIf(at -> now - at >= HOLD_MS); // Small map: drop stale hits here.
+            attackers.values().removeIf(hitMs -> now - hitMs >= HOLD_MS); // Small map: drop stale hits here.
             attackers.put(attacker, now);
         }
 
         /** True while {@code attacker} has hit {@code victim} within the last HOLD_MS. */
         static boolean isAttacking(UUID victim, UUID attacker, long now) {
             var attackers = victim == null || attacker == null ? null : HITS.get(victim);
-            Long at = attackers == null ? null : attackers.get(attacker);
-            if (at == null) return false;
-            if (now - at < HOLD_MS) return true;
-            attackers.remove(attacker, at); // Expired: forget it.
+            Long lastHitMs = attackers == null ? null : attackers.get(attacker);
+            if (lastHitMs == null) return false;
+            if (now - lastHitMs < HOLD_MS) return true;
+            attackers.remove(attacker, lastHitMs); // Expired: forget it.
             return false;
         }
 
@@ -467,22 +496,22 @@ public final class DynamicEntityScanner {
         }
 
         /** Records player-on-player hits (projectiles count for their shooter). World thread. */
-        static final class HitSystem extends com.hypixel.hytale.server.core.modules.entity.damage.DamageEventSystem {
-            @Override public com.hypixel.hytale.component.query.Query<EntityStore> getQuery() {
+        static final class HitSystem extends DamageEventSystem {
+            @Override public Query<EntityStore> getQuery() {
                 return PlayerRef.getComponentType();
             }
 
             /** Inspect group: runs after the filters, so only damage that really lands is seen. */
-            @Override public com.hypixel.hytale.component.SystemGroup<EntityStore> getGroup() {
-                return com.hypixel.hytale.server.core.modules.entity.damage.DamageModule.get().getInspectDamageGroup();
+            @Override public SystemGroup<EntityStore> getGroup() {
+                return DamageModule.get().getInspectDamageGroup();
             }
 
-            @Override public void handle(int index, com.hypixel.hytale.component.ArchetypeChunk<EntityStore> chunk,
-                                         Store<EntityStore> store, com.hypixel.hytale.component.CommandBuffer<EntityStore> buffer,
-                                         com.hypixel.hytale.server.core.modules.entity.damage.Damage damage) {
+            @Override public void handle(int index, ArchetypeChunk<EntityStore> chunk,
+                                         Store<EntityStore> store, CommandBuffer<EntityStore> buffer,
+                                         Damage damage) {
                 try {
                     // Cheapest test first: most damage is from creatures, falls or the world.
-                    if (!(damage.getSource() instanceof com.hypixel.hytale.server.core.modules.entity.damage.Damage.EntitySource source)) return;
+                    if (!(damage.getSource() instanceof Damage.EntitySource source)) return;
                     Ref<EntityStore> attackerRef = source.getRef();
                     if (attackerRef == null || !attackerRef.isValid()) return;
                     PlayerRef attacker = buffer.getComponent(attackerRef, PlayerRef.getComponentType());
@@ -500,13 +529,13 @@ public final class DynamicEntityScanner {
         }
 
         /** Clears a player's attacks on everyone when they die. World thread. */
-        static final class DeathSystem extends com.hypixel.hytale.server.core.modules.entity.damage.DeathSystems.OnDeathSystem {
-            @Override public com.hypixel.hytale.component.query.Query<EntityStore> getQuery() {
+        static final class DeathSystem extends DeathSystems.OnDeathSystem {
+            @Override public Query<EntityStore> getQuery() {
                 return PlayerRef.getComponentType();
             }
 
-            @Override public void onComponentAdded(Ref<EntityStore> ref, com.hypixel.hytale.server.core.modules.entity.damage.DeathComponent death,
-                                                   Store<EntityStore> store, com.hypixel.hytale.component.CommandBuffer<EntityStore> buffer) {
+            @Override public void onComponentAdded(Ref<EntityStore> ref, DeathComponent death,
+                                                   Store<EntityStore> store, CommandBuffer<EntityStore> buffer) {
                 try {
                     if (HITS.isEmpty()) return;
                     PlayerRef player = buffer.getComponent(ref, PlayerRef.getComponentType());
@@ -522,13 +551,13 @@ public final class DynamicEntityScanner {
     private static List<Ref<EntityStore>> nearby(Store<EntityStore> store, Vector3d position,
                                                  double radius, double height, boolean npc) {
         try {
-            com.hypixel.hytale.component.spatial.SpatialResource<Ref<EntityStore>, EntityStore> resource;
+            SpatialResource<Ref<EntityStore>, EntityStore> resource;
             if (npc) {
-                var plugin = com.hypixel.hytale.server.npc.NPCPlugin.get();
+                var plugin = NPCPlugin.get();
                 if (plugin == null || plugin.getNpcSpatialResource() == null) return null;
                 resource = store.getResource(plugin.getNpcSpatialResource());
             } else {
-                var module = com.hypixel.hytale.server.core.modules.entity.EntityModule.get();
+                var module = EntityModule.get();
                 if (module == null || module.getPlayerSpatialResourceType() == null) return null;
                 resource = store.getResource(module.getPlayerSpatialResourceType());
             }
@@ -551,7 +580,7 @@ public final class DynamicEntityScanner {
         List<Ref<EntityStore>> found = new ArrayList<>();
         double x = position.x(), z = position.z(), radiusSq = radius * radius;
         // NPCComponent is the authoritative NPC component from 0.8.0-pre.6 on.
-        com.hypixel.hytale.component.query.Query<EntityStore> type =
+        Query<EntityStore> type =
                 npc ? NPCComponent.getComponentType() : Player.getComponentType();
         try {
             store.forEachChunk(type, (chunk, commandBuffer) -> {
@@ -559,8 +588,8 @@ public final class DynamicEntityScanner {
                     try {
                         TransformComponent transform = chunk.getComponent(i, TransformComponent.getComponentType());
                         if (transform == null) continue;
-                        Vector3d at = transform.getPosition();
-                        double dx = at.x() - x, dz = at.z() - z;
+                        Vector3d entityPosition = transform.getPosition();
+                        double dx = entityPosition.x() - x, dz = entityPosition.z() - z;
                         if (dx * dx + dz * dz <= radiusSq) found.add(chunk.getReferenceTo(i));
                     } catch (Exception ignored) {
                         // One unreadable entity must not end the chunk scan.
@@ -576,7 +605,11 @@ public final class DynamicEntityScanner {
     /** Hytale rebuilds the spatial indices every world tick, so indexed positions are at most one tick old. */
     private static final double INDEX_SLACK = 8.0;
 
-    static <T> List<T> collectNearby(com.hypixel.hytale.component.spatial.SpatialStructure<T> structure,
+    /**
+     * Entities near a position from one of Hytale's spatial indexes, including a little slack:
+     * callers check the exact distance afterwards.
+     */
+    static <T> List<T> collectNearby(SpatialStructure<T> structure,
                                      Vector3d position, double radius, double height) {
         // Cylinder: horizontal circle plus a vertical band. collectCylinder takes the FULL
         // height (it tests |dy| <= height / 2); no vertical filter means every elevation.
@@ -587,7 +620,7 @@ public final class DynamicEntityScanner {
     }
 
     /** A role parameter name usable in {"Compute": name}; compiled once (role JSON is read on the render pool). */
-    private static final java.util.regex.Pattern PARAMETER_NAME = java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+    private static final Pattern PARAMETER_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
     /** Retains positions/references only; expensive AI inspection follows selection. */
     static final class NearestNpcs {
@@ -613,9 +646,11 @@ public final class DynamicEntityScanner {
             double dx = markerX - x, dz = markerZ - z;
             return dx * dx + dz * dz;
         }
+        /** Cheap test before the costlier checks: would this position make the list right now? */
         boolean wouldAccept(double markerX, double markerZ) {
             return candidates.size() < limit || distance(markerX, markerZ) < candidates.peek().distanceSquared();
         }
+        /** Adds a creature, dropping the furthest one when the list is full. */
         void add(Ref<EntityStore> ref, NPCComponent npc, double markerX, double markerZ, double heightGap) {
             double distance = distance(markerX, markerZ);
             if (candidates.size() >= limit) {
@@ -624,6 +659,7 @@ public final class DynamicEntityScanner {
             }
             candidates.add(new Candidate(ref, npc, markerX, markerZ, heightGap, distance));
         }
+        /** The kept creatures, nearest first. */
         List<Candidate> sorted() {
             var result = new ArrayList<>(candidates);
             result.sort(NEAREST);
@@ -656,6 +692,10 @@ public final class DynamicEntityScanner {
         private record Entry(DynamicMinimapColours.Key key, int engagement, long expiresAt) { }
         private final DapperMapUtil.ScanCache<Ref<EntityStore>, Entry> entries = new DapperMapUtil.ScanCache<>();
 
+        /**
+         * The creature's threat colour for this player: the remembered one, or a new classification
+         * when it has expired or the creature's engagement with the player changed.
+         */
         DynamicMinimapColours.Key classify(Ref<EntityStore> npcRef, NPCComponent npc, Ref<EntityStore> playerRef,
                                            ComponentAccessor<EntityStore> accessor, long now, long passiveTtl,
                                            SharedReads shared) {
@@ -683,7 +723,7 @@ public final class DynamicEntityScanner {
             return cached.key();
         }
 
-        /** E3: keeps a pool member's entry for the next scan without classifying it. */
+        /** Keeps a pool member's entry for the next scan without classifying it. */
         void carry(Ref<EntityStore> npcRef) { this.entries.carry(npcRef); }
 
         /** Keeps only creatures seen in the scan just finished. */
@@ -703,7 +743,7 @@ public final class DynamicEntityScanner {
     }
 
     /**
-     * E2: viewer-independent raw creature reads (locked target, executing-attack flag, current
+     * Viewer-independent raw creature reads (locked target, executing-attack flag, current
      * body-motion target), read once per creature per world tick and shared by every viewer's
      * scan in that tick. Viewer-specific checks (is the target ME, attitude, overrides) stay per
      * viewer. One instance per world thread (ThreadLocal), stamped with the store and world
@@ -788,7 +828,7 @@ public final class DynamicEntityScanner {
 
         /** Runs inside every entity-store tick (world thread, no scan runs meanwhile): drops the reads
          * so no viewer after the tick sees pre-tick AI state. Paused worlds skip it (NPCs are frozen). */
-        static final class TickSystem extends com.hypixel.hytale.component.system.tick.TickingSystem<EntityStore> {
+        static final class TickSystem extends TickingSystem<EntityStore> {
             @Override public void tick(float dt, int systemIndex, Store<EntityStore> store) {
                 SharedReads reads = LOCAL.get();
                 if (reads != null && !reads.stale) {
@@ -801,9 +841,9 @@ public final class DynamicEntityScanner {
 
     /** Full threat classification, reading the creature's locked target and attack state itself. */
     private static DynamicMinimapColours.Key colourFor(Ref<EntityStore> npcRef, NPCComponent npc,
-                                                       Ref<EntityStore> playerRef, ComponentAccessor<EntityStore> commandBuffer) {
-        return colourFor(npcRef, npc, playerRef, commandBuffer,
-                getLockedTarget(npcRef, commandBuffer), isExecutingAttack(npcRef, commandBuffer), profileOf(npc));
+                                                       Ref<EntityStore> playerRef, ComponentAccessor<EntityStore> accessor) {
+        return colourFor(npcRef, npc, playerRef, accessor,
+                getLockedTarget(npcRef, accessor), isExecutingAttack(npcRef, accessor), profileOf(npc));
     }
 
     /** The creature's role threat profile (UNKNOWN when it can't be read). */
@@ -824,19 +864,19 @@ public final class DynamicEntityScanner {
 
     /** Full threat classification with the locked target, attack state and role profile already read. */
     private static DynamicMinimapColours.Key colourFor(Ref<EntityStore> npcRef, NPCComponent npc,
-                                                       Ref<EntityStore> playerRef, ComponentAccessor<EntityStore> commandBuffer,
+                                                       Ref<EntityStore> playerRef, ComponentAccessor<EntityStore> accessor,
                                                        Ref<EntityStore> lockedTarget, boolean executingAttack,
                                                        NpcThreatProfile profile) {
         try {
             if (playerRef == null || !playerRef.isValid()) return NEUTRAL;
-            WorldSupport worldSupport = WorldSupport.get(npcRef, commandBuffer);
+            WorldSupport worldSupport = WorldSupport.get(npcRef, accessor);
             Attitude dynamicAttitude = null;
             if (worldSupport != null) {
                 try {
                     // Native lookup requires lazy cache setup, including passive roles
                     // whose own AI never requests an attitude sensor.
                     worldSupport.requireAttitudeCache();
-                    dynamicAttitude = worldSupport.getAttitude(npcRef, playerRef, commandBuffer);
+                    dynamicAttitude = worldSupport.getAttitude(npcRef, playerRef, accessor);
                 } catch (Exception ignored) { }
             }
             Attitude defaultAttitude = worldSupport == null ? null : worldSupport.getDefaultPlayerAttitude();
@@ -844,10 +884,10 @@ public final class DynamicEntityScanner {
             boolean targetingPlayer = sameEntity(lockedTarget, playerRef);
             String state = null;
             try {
-                StateSupport support = StateSupport.get(npcRef, commandBuffer);
+                StateSupport support = StateSupport.get(npcRef, accessor);
                 if (support != null) state = support.getStateName();
             } catch (RuntimeException ignored) { }
-            var signals = NpcBehaviourSignals.capture(npc.getRole(), npc.getRoleIndex(), playerRef, lockedTarget, npcRef, commandBuffer);
+            var signals = NpcBehaviourSignals.capture(npc.getRole(), npc.getRoleIndex(), playerRef, lockedTarget, npcRef, accessor);
             return NpcThreatClassifier.classify(profile, dynamicAttitude, defaultAttitude,
                     override, targetingPlayer, state, executingAttack, signals);
         } catch (RuntimeException | LinkageError ignored) { // LinkageError: server API changed under us.
@@ -855,15 +895,15 @@ public final class DynamicEntityScanner {
         }
     }
 
-    private static Ref<EntityStore> getLockedTarget(Ref<EntityStore> npcRef, ComponentAccessor<EntityStore> commandBuffer) {
-        Ref<EntityStore> target = rawLockedTarget(npcRef, commandBuffer);
+    private static Ref<EntityStore> getLockedTarget(Ref<EntityStore> npcRef, ComponentAccessor<EntityStore> accessor) {
+        Ref<EntityStore> target = rawLockedTarget(npcRef, accessor);
         return target != null && target.isValid() ? target : null;
     }
 
     /** The creature's "LockedTarget" slot as stored (validity not checked), or null. */
-    private static Ref<EntityStore> rawLockedTarget(Ref<EntityStore> npcRef, ComponentAccessor<EntityStore> commandBuffer) {
+    private static Ref<EntityStore> rawLockedTarget(Ref<EntityStore> npcRef, ComponentAccessor<EntityStore> accessor) {
         try {
-            MarkedEntitySupport markedEntitySupport = MarkedEntitySupport.get(npcRef, commandBuffer);
+            MarkedEntitySupport markedEntitySupport = MarkedEntitySupport.get(npcRef, accessor);
             return markedEntitySupport == null ? null : markedEntitySupport.getMarkedEntityRef("LockedTarget");
         } catch (Exception ignored) {
             return null;
@@ -894,6 +934,11 @@ public final class DynamicEntityScanner {
 
         private NpcBehaviourSignals() { }
 
+        /**
+         * What the creature is doing now: whether it can attack at all, where it is moving in
+         * relation to this player, and whether an attack on this player is running. Returns UNKNOWN,
+         * never an exception, when Hytale's AI objects can't be read.
+         */
         static Signals capture(Role role, int roleIndex, Ref<EntityStore> player, Ref<EntityStore> lockedTarget,
                                Ref<EntityStore> npcRef, ComponentAccessor<EntityStore> accessor) {
             if (role == null) return Signals.UNKNOWN;
@@ -951,7 +996,8 @@ public final class DynamicEntityScanner {
             };
         }
 
-        static boolean approaching(Steering steering, org.joml.Vector3dc npc, org.joml.Vector3dc player) {
+        /** True when the steering points towards the player (within about 87 degrees of straight at them). */
+        static boolean approaching(Steering steering, Vector3dc npc, Vector3dc player) {
             if (steering == null || !steering.hasTranslation()) return false;
             double dx = player.x() - npc.x(), dz = player.z() - npc.z();
             double sx = steering.getX(), sz = steering.getZ();
@@ -968,6 +1014,7 @@ public final class DynamicEntityScanner {
          */
         private static final ConcurrentHashMap<Integer, Long> PASSIVE_ROLES = new ConcurrentHashMap<>();
 
+        /** The creature's inspected behaviour tree, walked once per role instance and then remembered. */
         private static Tree tree(Role role, int roleIndex) {
             Instruction root = role.getRootInstruction();
             Tree cached = TREES.get(role);
@@ -991,6 +1038,11 @@ public final class DynamicEntityScanner {
             return tree;
         }
 
+        /**
+         * Walks a behaviour tree, collecting its attack actions. The answer is "can attack" when any
+         * part can, "unknown" when some part couldn't be read or recognised, and "no offence" only
+         * when every part was recognised as harmless.
+         */
         static Capability inspect(IAnnotatedComponent root, List<WeakReference<ActionAttack>> attacks) {
             if (root == null) return Capability.UNKNOWN;
             Set<IAnnotatedComponent> seen = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -1026,6 +1078,7 @@ public final class DynamicEntityScanner {
             return offensive ? Capability.ATTACK_CAPABLE : incomplete ? Capability.UNKNOWN : Capability.NO_OFFENSE;
         }
 
+        /** Judges one behaviour-tree part by its class. Anything not from Hytale is UNKNOWN. */
         static Capability componentCapability(Class<?> type) {
             if (ActionAttack.class.isAssignableFrom(type) || BodyMotionCharge.class.isAssignableFrom(type))
                 return Capability.ATTACK_CAPABLE;
@@ -1046,6 +1099,7 @@ public final class DynamicEntityScanner {
             return Capability.NO_OFFENSE;
         }
 
+        /** The target found by the nearest enclosing instruction's sensor, or null. */
         private static Ref<EntityStore> targetFromParents(IAnnotatedComponent node) {
             // The fixed bound also terminates malformed cyclic parent chains.
             // No per-query visited-set allocation is needed for this read-only walk.
@@ -1061,6 +1115,7 @@ public final class DynamicEntityScanner {
             return null;
         }
 
+        /** A private field of Hytale's Instruction class, or null when it no longer exists. */
         private static Field instructionField(String name) {
             try {
                 Field field = Instruction.class.getDeclaredField(name);
@@ -1079,11 +1134,15 @@ public final class DynamicEntityScanner {
         private static final ConcurrentHashMap<Integer, Cached> CACHE = new ConcurrentHashMap<>();
         private static final AtomicLong GENERATION = new AtomicLong();
         /** Role indexes whose profile is being read on the render pool. */
-        private static final java.util.Set<Integer> PENDING = ConcurrentHashMap.newKeySet();
+        private static final Set<Integer> PENDING = ConcurrentHashMap.newKeySet();
         private static volatile BuilderManager observedManager;
 
         private NpcThreatClassifier() { }
 
+        /**
+         * What a role's asset files say about its behaviour. The files are read on the render pool,
+         * so until they arrive this returns the role's previous profile, or LOADING. World thread.
+         */
         static NpcThreatProfile profileFor(int roleIndex) {
             try {
                 NPCPlugin plugin = NPCPlugin.get();
@@ -1103,7 +1162,7 @@ public final class DynamicEntityScanner {
                     try {
                         // Components can be referenced repeatedly by one resolved role. Read
                         // each asset once per resolution, including missing/unreadable assets.
-                        var assets = new java.util.HashMap<String, JsonObject>();
+                        var assets = new HashMap<String, JsonObject>();
                         NpcThreatProfile profile = NpcThreatProfile.resolve(info.getKeyName(), name -> {
                             if (!assets.containsKey(name)) assets.put(name, read(manager, name));
                             return assets.get(name);
@@ -1123,6 +1182,10 @@ public final class DynamicEntityScanner {
             }
         }
 
+        /**
+         * Starts listening for role reloads, which drop every cached profile. Hytale has no way to
+         * remove this listener, so each /plugin reload leaves one behind.
+         */
         private static synchronized void observe(BuilderManager manager) {
             if (manager == observedManager) return;
             manager.addBuilderReloadListener(ignored -> {
@@ -1135,16 +1198,24 @@ public final class DynamicEntityScanner {
             observedManager = manager;
         }
 
+        /** A role's asset file as JSON, or null when missing or unreadable. Render pool only (disk). */
         private static JsonObject read(BuilderManager manager, String name) {
             BuilderInfo info = manager.tryGetBuilderInfo(manager.getIndex(name));
             if (info == null || info.getPath() == null) return null;
             try (Reader reader = Files.newBufferedReader(info.getPath(), StandardCharsets.UTF_8)) {
                 return JsonParser.parseReader(reader).getAsJsonObject();
-            } catch (java.io.IOException | RuntimeException ignored) {
+            } catch (IOException | RuntimeException ignored) {
                 return null;
             }
         }
 
+        /**
+         * Decides the threat colour. Order matters; the first rule that fits wins: 1. attacking this
+         * player now (live evidence, whatever the species); 2. friendly; 3. can't attack, or only
+         * ever flees; 4. an aggressive species, even while calm; 5. hostile or neutral by its
+         * attitude towards the player. When unsure it answers neutral, so a harmless creature isn't
+         * shown as a threat.
+         */
         static DynamicMinimapColours.Key classify(NpcThreatProfile profile, Attitude attitude,
                                                   Attitude defaultAttitude, Attitude override, boolean targetingPlayer,
                                                   String state, boolean executingAttack, NpcBehaviourSignals.Signals signals) {
@@ -1192,10 +1263,11 @@ public final class DynamicEntityScanner {
         }
     }
 
-    /** Conservative native-template adapters plus structural state/action inspection.
-     * Reads current asset definitions, never species names or predator group membership.
-     * This is deliberately not a general Hytale expression interpreter. */
     /**
+     * How a creature role behaves, worked out from Hytale's own role templates plus the states and
+     * actions in its asset files. Reads current asset definitions, never species names or predator
+     * group membership. This is deliberately not a general Hytale expression interpreter.
+     *
      * {@code critter}: Critter Markers bits for a creature that can only flee (never attack):
      * {@link #GROUND_CRITTER} for Hytale's "Critter" memory category (mice, frogs, squirrels,
      * snails...), {@link #FLYING_CRITTER} for one that moves by flying (birds, bats). 0 otherwise.
@@ -1214,6 +1286,12 @@ public final class DynamicEntityScanner {
         /** Same as UNKNOWN, returned (by identity) while the role's profile is still being read. */
         static final NpcThreatProfile LOADING = new NpcThreatProfile(Kind.UNKNOWN, false);
 
+        /**
+         * Works out a role's behaviour from its asset files. A role is often a "Variant" of a
+         * template: this follows the chain to the template, applies each variant's changes on top,
+         * then picks the known behaviour for that template or, for an unknown one, infers it from
+         * the instructions. {@code assets}: role name to its JSON.
+         */
         static NpcThreatProfile resolve(String roleName, Function<String, JsonObject> assets) {
             List<JsonObject> variants = new ArrayList<>();
             Set<String> visited = new HashSet<>();
@@ -1240,10 +1318,10 @@ public final class DynamicEntityScanner {
             collectParameters(root, parameters);
             for (int i = variants.size() - 1; i >= 0; i--) collectParameters(variants.get(i), parameters);
             Map<String, JsonElement> values = new HashMap<>();
-            root.entrySet().forEach(e -> values.put(e.getKey(), e.getValue()));
+            root.entrySet().forEach(entry -> values.put(entry.getKey(), entry.getValue()));
             for (int i = variants.size() - 1; i >= 0; i--) {
                 JsonObject modify = jsonObject(variants.get(i).get("Modify"));
-                if (modify != null) modify.entrySet().forEach(e -> values.put(e.getKey(), e.getValue()));
+                if (modify != null) modify.entrySet().forEach(entry -> values.put(entry.getKey(), entry.getValue()));
             }
             return switch (name) {
                 case "Template_Beasts_Passive_Critter", "Template_Birds_Passive",
@@ -1288,6 +1366,10 @@ public final class DynamicEntityScanner {
         private static final Set<String> PASSIVE_STATES =
                 Set.of("Idle", "Alerted", "Flee", "Panic", "Sleep", "ReturnHome", "Search");
 
+        /**
+         * True when a state name is one of this role's attack states or nested below one ("Combat"
+         * also covers "Combat.Chase").
+         */
         boolean offensiveState(String state) {
             if (!combatStates || state == null) return false;
             // Combat.Maybe decides whether to accept a flock request; it is not engagement yet.
@@ -1322,6 +1404,10 @@ public final class DynamicEntityScanner {
             return new NpcThreatProfile(kind, true, Set.copyOf(offensive));
         }
 
+        /**
+         * Collects the names of states that contain an attack. {@code enclosing} is the state the
+         * current node sits in, as a nested state is written relative to it (".Chase").
+         */
         private static void collectOffensiveStates(JsonElement element, String enclosing, Set<String> result, int depth) {
             if (element == null || depth > 64) return;
             if (element.isJsonArray()) {
@@ -1346,26 +1432,26 @@ public final class DynamicEntityScanner {
 
         /** An enabled "FleeIfNotThreatened" branch whose sensor includes players and whose actions enter Flee. */
         private static boolean playerFleeDecision(JsonElement element, int depth) {
-            return jsonAny(element, depth, 64, true, (node, at) -> {
+            return jsonAny(element, depth, 64, true, (node, nodeDepth) -> {
                 JsonObject enabled = jsonObject(node.get("Enabled"));
                 return enabled != null && "FleeIfNotThreatened".equals(jsonString(enabled.get("Compute")))
-                        && hasPlayerGroup(node.get("Sensor"), at + 1) && hasStateAction(node.get("Actions"), "Flee", at + 1);
+                        && hasPlayerGroup(node.get("Sensor"), nodeDepth + 1) && hasStateAction(node.get("Actions"), "Flee", nodeDepth + 1);
             });
         }
 
         /** A "!FleeIfNotThreatened" branch with a Target sensor whose actions send Combat.Message. */
         private static boolean hasChaseDecision(JsonElement element, int depth) {
-            return jsonAny(element, depth, 64, true, (node, at) -> {
+            return jsonAny(element, depth, 64, true, (node, nodeDepth) -> {
                 JsonObject enabled = jsonObject(node.get("Enabled"));
                 return enabled != null && "!FleeIfNotThreatened".equals(jsonString(enabled.get("Compute")))
-                        && hasType(node.get("Sensor"), "Target", at + 1)
-                        && hasStateAction(node.get("Actions"), "Combat.Message", at + 1);
+                        && hasType(node.get("Sensor"), "Target", nodeDepth + 1)
+                        && hasStateAction(node.get("Actions"), "Combat.Message", nodeDepth + 1);
             });
         }
 
         /** An NPCGroup node whose IncludeGroups lists "Player". */
         private static boolean hasPlayerGroup(JsonElement element, int depth) {
-            return jsonAny(element, depth, 64, false, (node, at) -> {
+            return jsonAny(element, depth, 64, false, (node, nodeDepth) -> {
                 if (!"NPCGroup".equals(jsonString(node.get("Type"))) || !node.has("IncludeGroups")
                         || !node.get("IncludeGroups").isJsonArray()) return false;
                 for (JsonElement group : node.getAsJsonArray("IncludeGroups")) if ("Player".equals(jsonString(group))) return true;
@@ -1375,15 +1461,16 @@ public final class DynamicEntityScanner {
 
         /** A State action that enters {@code state}. */
         private static boolean hasStateAction(JsonElement element, String state, int depth) {
-            return jsonAny(element, depth, 64, false, (node, at) ->
+            return jsonAny(element, depth, 64, false, (node, nodeDepth) ->
                     "State".equals(jsonString(node.get("Type"))) && state.equals(jsonString(node.get("State"))));
         }
 
         /** An enabled node of the given "Type". */
         private static boolean hasType(JsonElement element, String type, int depth) {
-            return jsonAny(element, depth, 64, true, (node, at) -> type.equals(jsonString(node.get("Type"))));
+            return jsonAny(element, depth, 64, true, (node, nodeDepth) -> type.equals(jsonString(node.get("Type"))));
         }
 
+        /** True while the creature is breaking off (fleeing, panicking, returning home). */
         boolean disengagingState(String state) {
             if (!combatStates || state == null || state.equals("Flee.Attack")) return false;
             return state.equals("Flee") || state.startsWith("Flee.")
@@ -1399,19 +1486,24 @@ public final class DynamicEntityScanner {
         private static Boolean fleeIfNotThreatened(Map<String, JsonElement> values, Map<String, JsonElement> parameters) {
             JsonElement raw = values.get("FleeIfNotThreatened");
             if (raw == null) raw = parameters.get("FleeIfNotThreatened");
-            JsonElement flee = evaluate(raw, parameters, new HashSet<>());
-            return flee != null && flee.isJsonPrimitive() && flee.getAsJsonPrimitive().isBoolean() ? flee.getAsBoolean() : null;
+            return DapperMapUtil.jsonBool(evaluate(raw, parameters, new HashSet<>()));
         }
 
+        /** Adds a file's parameter defaults to {@code result}, replacing earlier ones of the same name. */
         private static void collectParameters(JsonObject json, Map<String, JsonElement> result) {
             JsonObject parameters = jsonObject(json.get("Parameters"));
             if (parameters == null) return;
-            parameters.entrySet().forEach(e -> {
-                JsonObject definition = jsonObject(e.getValue());
-                if (definition != null && definition.has("Value")) result.put(e.getKey(), definition.get("Value"));
+            parameters.entrySet().forEach(entry -> {
+                JsonObject definition = jsonObject(entry.getValue());
+                if (definition != null && definition.has("Value")) result.put(entry.getKey(), definition.get("Value"));
             });
         }
 
+        /**
+         * The plain value behind {"Compute": "ParameterName"}, following names until a value is
+         * found. Null for real expressions, which aren't interpreted, and for names that lead back
+         * to themselves.
+         */
         private static JsonElement evaluate(JsonElement value, Map<String, JsonElement> parameters, Set<String> seen) {
             if (value == null || value.isJsonNull()) return null;
             if (value.isJsonPrimitive()) return value;
@@ -1432,6 +1524,10 @@ public final class DynamicEntityScanner {
         /** Native offensive component types; any of them rules out an "avoids player" profile. */
         private static final List<String> OFFENSIVE_TYPES =
                 List.of("Attack", "Charge", "EntityHitInteraction", "BlockHitInteraction", "SpawnInteraction", "ApplyEntityEffect");
+        /**
+         * True only when the role clearly runs from players: it notices them, that leads to its Flee
+         * state, that state really moves it away, and nothing in the tree can attack.
+         */
         static boolean avoidsPlayer(JsonElement instructions, Map<String, JsonElement> parameters,
                                     Map<String, JsonElement> values, Function<String, JsonObject> assets) {
             Map<String, JsonElement> environment = new HashMap<>(parameters);
@@ -1448,38 +1544,45 @@ public final class DynamicEntityScanner {
             } catch (RuntimeException failure) { return false; }
         }
 
-        private static JsonElement expand(JsonElement element, Map<String, JsonElement> env, Map<String, String> states,
+        /**
+         * Copies a role's instructions with every reference to a shared component replaced by that
+         * component's content, so the checks above can search one complete tree. {@code states} maps
+         * a component's own state names to the ones the role gave it. {@code budget} is the number
+         * of nodes left, which stops huge or endless trees. Throws when anything can't be resolved:
+         * the role then counts as "not known to avoid players".
+         */
+        private static JsonElement expand(JsonElement element, Map<String, JsonElement> parameters, Map<String, String> states,
                                           Function<String, JsonObject> assets, int depth, int[] budget) {
             if (element == null) return JsonNull.INSTANCE;
             if (depth > 64 || --budget[0] < 0) throw new IllegalArgumentException("inspection budget");
             if (element.isJsonArray()) {
                 JsonArray out = new JsonArray();
-                for (JsonElement child : element.getAsJsonArray()) out.add(expand(child, env, states, assets, depth + 1, budget));
+                for (JsonElement child : element.getAsJsonArray()) out.add(expand(child, parameters, states, assets, depth + 1, budget));
                 return out;
             }
             if (!element.isJsonObject()) return element.deepCopy();
             JsonObject node = element.getAsJsonObject();
-            if (node.has("Enabled") && new JsonPrimitive(false).equals(resolve(node.get("Enabled"), env))) return JsonNull.INSTANCE;
+            if (node.has("Enabled") && new JsonPrimitive(false).equals(resolve(node.get("Enabled"), parameters))) return JsonNull.INSTANCE;
             if (node.has("Reference")) {
                 for (String key : EXECUTABLE_KEYS)
                     if (node.has(key)) throw new IllegalArgumentException("executable reference override");
-                JsonElement reference = resolve(node.get("Reference"), env);
+                JsonElement reference = resolve(node.get("Reference"), parameters);
                 if (!reference.isJsonPrimitive() || !reference.getAsJsonPrimitive().isString())
                     throw new IllegalArgumentException("unresolved component reference");
                 String name = reference.getAsString();
                 if (name.isEmpty() && node.has("Nullable") && node.get("Nullable").getAsBoolean()) return JsonNull.INSTANCE;
                 JsonObject definition = assets.apply(name);
                 if (definition == null || !definition.has("Content")) throw new IllegalArgumentException("missing component");
-                Map<String, JsonElement> childEnv = new HashMap<>(env);
+                Map<String, JsonElement> childEnv = new HashMap<>(parameters);
                 JsonObject params = jsonObject(definition.get("Parameters"));
                 if (params != null) params.entrySet().forEach(entry -> {
                     JsonObject parameter = jsonObject(entry.getValue());
-                    if (parameter != null && parameter.has("Value")) childEnv.put(entry.getKey(), resolve(parameter.get("Value"), env));
+                    if (parameter != null && parameter.has("Value")) childEnv.put(entry.getKey(), resolve(parameter.get("Value"), parameters));
                 });
                 JsonObject modify = jsonObject(node.get("Modify"));
                 if (modify != null) for (String key : EXECUTABLE_KEYS)
                     if (modify.has(key)) throw new IllegalArgumentException("executable component replacement");
-                if (modify != null) modify.entrySet().forEach(entry -> childEnv.put(entry.getKey(), resolve(entry.getValue(), env)));
+                if (modify != null) modify.entrySet().forEach(entry -> childEnv.put(entry.getKey(), resolve(entry.getValue(), parameters)));
                 Map<String, String> childStates = new HashMap<>();
                 JsonElement imports = params == null ? null : params.get("_ImportStates");
                 JsonElement exports = childEnv.get("_ExportStates");
@@ -1497,7 +1600,7 @@ public final class DynamicEntityScanner {
             JsonObject out = new JsonObject();
             for (var entry : node.entrySet()) {
                 if (entry.getKey().equals("$Comment") || entry.getKey().equals("Parameters")) continue;
-                out.add(entry.getKey(), expand(resolve(entry.getValue(), env), env, states, assets, depth + 1, budget));
+                out.add(entry.getKey(), expand(resolve(entry.getValue(), parameters), parameters, states, assets, depth + 1, budget));
             }
             if ("ParentState".equals(jsonString(out.get("Type")))) {
                 String state = jsonString(out.get("State"));
@@ -1508,18 +1611,24 @@ public final class DynamicEntityScanner {
             return out;
         }
 
-        private static JsonElement resolve(JsonElement value, Map<String, JsonElement> env) {
+        /** Like evaluate, but keeps the last value it reached instead of giving up. */
+        private static JsonElement resolve(JsonElement value, Map<String, JsonElement> parameters) {
             Set<String> seen = new HashSet<>();
             while (value != null && value.isJsonObject()) {
                 String key = jsonString(value.getAsJsonObject().get("Compute"));
-                if (key == null || !PARAMETER_NAME.matcher(key).matches() || !seen.add(key) || !env.containsKey(key)) break;
-                value = env.get(key);
+                if (key == null || !PARAMETER_NAME.matcher(key).matches() || !seen.add(key) || !parameters.containsKey(key)) break;
+                value = parameters.get(key);
             }
             return value == null ? JsonNull.INSTANCE : value;
         }
+        /** A branch that senses a player and enters Alerted. */
         private static boolean playerAlert(JsonElement tree) {
             return any(tree, node -> positivePlayer(node.get("Sensor")) && containsStateAction(node.get("Actions"), "Alerted"));
         }
+        /**
+         * A branch for {@code state} that leads to {@code goal}: a movement of that type when {@code
+         * motion} is set, else a change to that state.
+         */
         private static boolean stateBranch(JsonElement tree, String state, String goal, boolean motion) {
             return any(tree, node -> {
                 JsonObject sensor = jsonObject(node.get("Sensor"));
@@ -1529,6 +1638,7 @@ public final class DynamicEntityScanner {
                         || any(node.get("Instructions"), child -> containsStateAction(child.get("Actions"), goal));
             });
         }
+        /** A sensor that looks for players, ignoring anything inside a "Not". */
         private static boolean positivePlayer(JsonElement element) {
             if (element == null) return false;
             if (element.isJsonArray()) {
@@ -1548,8 +1658,8 @@ public final class DynamicEntityScanner {
             return any(tree, node -> type.equals(jsonString(node.get("Type"))));
         }
         /** Any node in an expanded tree (already bounded by expand's budget, so no depth limit). */
-        private static boolean any(JsonElement element, java.util.function.Predicate<JsonObject> predicate) {
-            return jsonAny(element, 0, Integer.MAX_VALUE, false, (node, at) -> predicate.test(node));
+        private static boolean any(JsonElement element, Predicate<JsonObject> predicate) {
+            return jsonAny(element, 0, Integer.MAX_VALUE, false, (node, nodeDepth) -> predicate.test(node));
         }
     }
 }

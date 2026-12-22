@@ -1,20 +1,20 @@
 package dev.scyphoz.dappermap.pages;
 
-import com.hypixel.hytale.server.core.permissions.PermissionQuery;
-import dev.scyphoz.dappermap.permissions.DapperMapPermissions;
-import dev.scyphoz.dappermap.permissions.SettingPermissions;
 import com.hypixel.hytale.codec.Codec;
 import com.hypixel.hytale.codec.KeyedCodec;
 import com.hypixel.hytale.codec.builder.BuilderCodec;
-import com.hypixel.hytale.server.core.codec.protocol.ColorCodec;
 import com.hypixel.hytale.component.Ref;
 import com.hypixel.hytale.component.Store;
 import com.hypixel.hytale.protocol.packets.interface_.CustomPageLifetime;
-import com.hypixel.hytale.protocol.packets.interface_.Page;
 import com.hypixel.hytale.protocol.packets.interface_.CustomUIEventBindingType;
+import com.hypixel.hytale.protocol.packets.interface_.Page;
 import com.hypixel.hytale.server.core.Message;
+import com.hypixel.hytale.server.core.codec.protocol.ColorCodec;
 import com.hypixel.hytale.server.core.entity.entities.Player;
 import com.hypixel.hytale.server.core.entity.entities.player.pages.InteractiveCustomUIPage;
+import com.hypixel.hytale.server.core.permissions.PermissionQuery;
+import com.hypixel.hytale.server.core.ui.DropdownEntryInfo;
+import com.hypixel.hytale.server.core.ui.LocalizableString;
 import com.hypixel.hytale.server.core.ui.builder.EventData;
 import com.hypixel.hytale.server.core.ui.builder.UICommandBuilder;
 import com.hypixel.hytale.server.core.ui.builder.UIEventBuilder;
@@ -23,30 +23,39 @@ import com.hypixel.hytale.server.core.universe.world.World;
 import com.hypixel.hytale.server.core.universe.world.storage.EntityStore;
 import dev.scyphoz.dappermap.DapperMap;
 import dev.scyphoz.dappermap.config.DapperMapConfig;
-import dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting;
+import dev.scyphoz.dappermap.dynamic.DynamicAssetPublisher;
+import dev.scyphoz.dappermap.dynamic.DynamicMinimapColours.Key;
+import dev.scyphoz.dappermap.dynamic.DynamicMinimapColours;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapRenderer;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapSession;
-import dev.scyphoz.dappermap.dynamic.DynamicAssetPublisher;
-import dev.scyphoz.dappermap.dynamic.DynamicMinimapColours;
-import dev.scyphoz.dappermap.dynamic.DynamicMinimapColours.Key;
+import dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting;
 import dev.scyphoz.dappermap.integration.BetterMapIntegration;
-import dev.scyphoz.dappermap.util.DapperMapUtil.LocalTimeZones;
+import dev.scyphoz.dappermap.permissions.DapperMapPermissions;
+import dev.scyphoz.dappermap.permissions.SettingPermissions;
 import dev.scyphoz.dappermap.service.DapperMapSessionManager;
 import dev.scyphoz.dappermap.util.DapperMapUtil.Lang;
+import dev.scyphoz.dappermap.util.DapperMapUtil.LocalTimeZones;
+import dev.scyphoz.dappermap.util.DapperMapUtil;
 
 import java.awt.Color;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
-import com.hypixel.hytale.server.core.ui.DropdownEntryInfo;
-import com.hypixel.hytale.server.core.ui.LocalizableString;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /** Tabbed settings editor used for both player preferences and administrator defaults. */
 public final class DapperMapSettingsPage
-        extends InteractiveCustomUIPage<DapperMapSettingsPage.Ev> {
+        extends InteractiveCustomUIPage<DapperMapSettingsPage.PageEvent> {
 
     private static final Color GOLD = new Color(16766571);
-    private static final Color BLUE = new Color(10345727);
     private static final Color GREEN = new Color(5757323);
     private static final Color VIOLET = new Color(0xB8AEFF);
     private static final Color MUTED = new Color(0x7F89A3);
@@ -57,7 +66,7 @@ public final class DapperMapSettingsPage
 
     private static final Row[] ROWS;
     /** Ids of the player-setting dropdown rows (server-limit rows are handled separately). */
-    private static final java.util.Set<String> DROPDOWN_IDS;
+    private static final Set<String> DROPDOWN_IDS;
     private final PlayerRef playerRef;
     private final DapperMapSessionManager sessions;
     private final DapperMapConfig config;
@@ -71,7 +80,7 @@ public final class DapperMapSettingsPage
     private int previewRevision = 0;
     private volatile int previewRequest = 0;
     private volatile boolean closed = false;
-    private final java.util.concurrent.atomic.AtomicBoolean previewQueued = new java.util.concurrent.atomic.AtomicBoolean();
+    private final AtomicBoolean previewQueued = new AtomicBoolean();
     private String lastPreviewPath;
     /** Preview label markup the client has in #PreviewText (empty: none). World thread. */
     private String lastPreviewTexts = "";
@@ -80,19 +89,19 @@ public final class DapperMapSettingsPage
     /** When the last preview render was admitted; renders are paced to PREVIEW_MIN_INTERVAL_MS. */
     private long lastPreviewStartMs = 0L;
     /** A paced preview is waiting on DapperMap's heartbeat thread. */
-    private final java.util.concurrent.atomic.AtomicBoolean previewTimerPending = new java.util.concurrent.atomic.AtomicBoolean();
+    private final AtomicBoolean previewTimerPending = new AtomicBoolean();
     private static final long PREVIEW_MIN_INTERVAL_MS = 150L;
     private static final int PREVIEW_SLOTS = 16;
     /** Per-event memo of setting permissions (null outside an event): each node is checked once per click. */
-    private java.util.Map<String, Boolean> permissionMemo;
+    private Map<String, Boolean> permissionMemo;
     private World previewWorld;
     private DynamicMinimapRenderer.LiveSnapshot previewSnapshot;
     /**
-     * Live preview (option 3): the player's live minimap runs with this page's draft while it's
+     * Live preview: the player's live minimap runs with this page's draft while it's
      * open and hands its state here (world thread) whenever it changes. Also the page's token for
      * DapperMapSessionManager.endLivePreview, so one page never ends another's preview.
      */
-    private final java.util.function.Consumer<DynamicMinimapRenderer.LiveSnapshot> previewListener = this::livePreviewChanged;
+    private final Consumer<DynamicMinimapRenderer.LiveSnapshot> previewListener = this::livePreviewChanged;
     /** The draft last handed to the live minimap (so unchanged drafts aren't pushed again). */
     private DynamicMinimapSetting lastPreviewDraft;
     /** Unsaved working copy used by the settings UI and live preview. */
@@ -114,7 +123,7 @@ public final class DapperMapSettingsPage
     }
 
     public DapperMapSettingsPage(PlayerRef playerRef, DapperMapSessionManager sessions, DapperMapConfig config, boolean adminMode) {
-        super(playerRef, CustomPageLifetime.CanDismiss, DapperMapSettingsPage.Ev.CODEC);
+        super(playerRef, CustomPageLifetime.CanDismiss, DapperMapSettingsPage.PageEvent.CODEC);
         this.playerRef = playerRef;
         this.sessions = sessions;
         this.config = config;
@@ -130,13 +139,14 @@ public final class DapperMapSettingsPage
         return page;
     }
 
+    /** Called by Hytale when the page opens: builds everything the player sees. */
     public void build(
             Ref<EntityStore> ref,
             UICommandBuilder builder,
             UIEventBuilder events,
             Store<EntityStore> store
     ) {
-        this.permissionMemo = new java.util.HashMap<>(); // Each node checked once per build.
+        this.permissionMemo = new HashMap<>(); // Each node checked once per build.
         try {
             this.buildPage(ref, builder, events, store);
         } finally {
@@ -144,6 +154,7 @@ public final class DapperMapSettingsPage
         }
     }
 
+    /** Sets up the draft settings and live preview, then fills in every part of the page. */
     private void buildPage(Ref<EntityStore> ref, UICommandBuilder builder, UIEventBuilder events,
                            Store<EntityStore> store) {
         if (this.adminMode && !this.playerRef.hasPermission(ADMIN_PERMISSION)) return;
@@ -200,6 +211,7 @@ public final class DapperMapSettingsPage
         builder.set("#PreviewTitle.Text", this.lang.get("preview.title", "P R E V I E W"));
     }
 
+    /** Creates the tab buttons. */
     private void bindNavigation(UICommandBuilder builder, UIEventBuilder events) {
         for (Tab tab : Tab.values()) {
             if (tab == Tab.SERVER && !this.adminMode) continue; // Hidden on the player page.
@@ -213,6 +225,7 @@ public final class DapperMapSettingsPage
         this.updateNavigationLabels(builder);
     }
 
+    /** Shows the active tab's title, description and editor, and hides the others. */
     private void updateTabVisibility(UICommandBuilder builder) {
         builder.set("#DapperMapSettingsListContainer.Visible",
                 this.activeTab != Tab.COLOURS && this.activeTab != Tab.POSITION);
@@ -231,6 +244,7 @@ public final class DapperMapSettingsPage
         builder.set("#PageSectionDescription.Text", sectionDescription);
     }
 
+    /** Replaces the colour or position editor with a notice when it can't be used now. */
     private void updateEditorAvailability(UICommandBuilder builder, DynamicMinimapSetting settings) {
         boolean colours = this.activeTab == Tab.COLOURS;
         boolean position = this.activeTab == Tab.POSITION;
@@ -248,16 +262,17 @@ public final class DapperMapSettingsPage
                 : this.lang.get("notice.position.permission", "PERMISSION REQUIRED TO EDIT POSITION"));
     }
 
+    /** Fills in the Colours tab and connects its controls. */
     private void bindColourEditor(UICommandBuilder builder, UIEventBuilder events, DynamicMinimapSetting settings) {
         // Each colour has its own node: the target list holds only the ones this player may change.
         List<Key> keys = this.colourKeys();
         if (!keys.isEmpty() && !keys.contains(this.selectedColour)) this.selectedColour = keys.get(0);
         builder.set("#ColourTarget.Entries", keys.stream()
-                .map(key -> new DropdownEntryInfo(LocalizableString.fromString(this.colourEntry(key)), key.id))
+                .map(key -> new DropdownEntryInfo(LocalizableString.fromString(key.entry(this.lang)), key.id))
                 .toList());
         builder.set("#ColourTarget.Value", this.selectedColour.id);
         builder.set("#ColourPicker.Color", settings.colours.hex(this.selectedColour));
-        builder.set("#ColourDescription.Text", this.colourDescription(this.selectedColour));
+        builder.set("#ColourDescription.Text", this.selectedColour.description(this.lang));
         builder.set("#ColourHex.Text", settings.colours.hex(this.selectedColour));
         boolean allowed = !keys.isEmpty();
         if (allowed) {
@@ -276,25 +291,15 @@ public final class DapperMapSettingsPage
                 "#ColourResetAllButtonSlot[0]", EventData.of("Action", "colour_reset_all"), false);
     }
 
-    /** "Frame / Map Edge": a colour's group and name, as the colour target dropdown lists them. */
-    private String colourEntry(Key key) {
-        String group = key.group.toLowerCase(java.util.Locale.ROOT).replace(' ', '_');
-        return this.lang.format("colours.entry", "{group} / {name}",
-                "group", this.lang.get("colours.group." + group, key.group),
-                "name", this.lang.get("colour." + key.id, key.label));
-    }
-
-    private String colourDescription(Key key) {
-        return this.lang.get("colour." + key.id + ".desc", key.description);
-    }
-
+    /** Shows the selected colour. {@code syncPicker}: also move the picker (not while it is being dragged). */
     private void refreshColourEditor(UICommandBuilder builder, DynamicMinimapSetting settings, boolean syncPicker) {
         builder.set("#ColourTarget.Value", this.selectedColour.id);
-        builder.set("#ColourDescription.Text", this.colourDescription(this.selectedColour));
+        builder.set("#ColourDescription.Text", this.selectedColour.description(this.lang));
         builder.set("#ColourHex.Text", settings.colours.hex(this.selectedColour));
         if (syncPicker) builder.set("#ColourPicker.Color", settings.colours.hex(this.selectedColour));
     }
 
+    /** Fills in the Position tab and connects its buttons and sliders. */
     private void bindPositionEditor(UICommandBuilder builder, UIEventBuilder events,
                                     DynamicMinimapSetting settings) {
         boolean allowed = this.hasSettingPermission(SettingPermissions.POSITION);
@@ -328,6 +333,10 @@ public final class DapperMapSettingsPage
         this.updatePositionEditor(builder, settings, true);
     }
 
+    /**
+     * Shows the draft position. {@code syncSliders}: also move the sliders (not while one is being
+     * dragged).
+     */
     private void updatePositionEditor(UICommandBuilder builder, DynamicMinimapSetting settings,
                                       boolean syncSliders) {
         int[] values = {settings.hudPositionX, settings.hudPositionY};
@@ -415,6 +424,10 @@ public final class DapperMapSettingsPage
         this.sessions.previewDraft(this.playerRef.getUuid(), settings);
     }
 
+    /**
+     * Redraws the preview from the live minimap's state, on the render pool. Requests made while one
+     * is being drawn collapse into the latest, and unchanged previews aren't sent again.
+     */
     private void updatePreview(UICommandBuilder ui, DynamicMinimapSetting settings) {
         int request = ++this.previewRequest;
         this.pushPreviewDraft(settings); // The live minimap previews the draft (a no-op when unchanged).
@@ -445,7 +458,7 @@ public final class DapperMapSettingsPage
         this.config.applyLimits(draft);
         DynamicMinimapRenderer.LiveSnapshot snapshot = this.previewSnapshot;
         boolean position = this.activeTab == Tab.POSITION;
-        String slug = dev.scyphoz.dappermap.util.DapperMapUtil.playerSlug(this.playerRef.getUuid());
+        String slug = DapperMapUtil.playerSlug(this.playerRef.getUuid());
         String path = previewSlotPath(slug, 0); // Final slot chosen on delivery (see showPreview).
         if (!DynamicMinimapSession.renderAsync(() -> {
             if (this.closed) { this.previewQueued.set(false); return; }
@@ -487,7 +500,7 @@ public final class DapperMapSettingsPage
                 });
             } catch (RuntimeException failure) {
                 this.previewQueued.set(false);
-                if (!dev.scyphoz.dappermap.util.DapperMapUtil.isStoppedWorld(failure)) throw failure;
+                if (!DapperMapUtil.isStoppedWorld(failure)) throw failure;
             }
         })) this.previewQueued.set(false);
     }
@@ -497,7 +510,7 @@ public final class DapperMapSettingsPage
      * sliders and the colour picker's current values. Uses the same permission and enabled
      * checks as their own events, so nothing the player couldn't change is touched.
      */
-    private void reconcileDraft(Ev event) {
+    private void reconcileDraft(PageEvent event) {
         DynamicMinimapSetting draft = this.draftSettings;
         if (draft == null || !draft.enabled) return;
         boolean changed = false;
@@ -513,7 +526,7 @@ public final class DapperMapSettingsPage
         }
         if (event.colour != null && VISIBLE_COLOUR_KEYS.contains(this.selectedColour)
                 && this.hasSettingPermission(SettingPermissions.forColour(this.selectedColour))) {
-            int rgb = dev.scyphoz.dappermap.util.DapperMapUtil.rgb(event.colour);
+            int rgb = DapperMapUtil.rgb(event.colour);
             if (draft.colours.rgb(this.selectedColour) != rgb) {
                 draft.colours = draft.colours.with(this.selectedColour, rgb);
                 changed = true;
@@ -542,9 +555,9 @@ public final class DapperMapSettingsPage
             // At least 4: the Position tab draws the whole HUD small (smaller text is unreadable).
             int font = Math.max(4, (int)Math.round(text.fontSize() * PREVIEW_SCALE_Y));
             double spacing = Math.round(text.letterSpacing() * PREVIEW_SCALE_X * 10.0D) / 10.0D;
-            dev.scyphoz.dappermap.util.DapperMapUtil.appendLabel(out, text.id(), left, top, width, height,
+            DapperMapUtil.appendLabel(out, text.id(), left, top, width, height,
                     text.text(), font, text.colour(), text.bold(), spacing,
-                    dev.scyphoz.dappermap.util.DapperMapUtil.alignmentName(text.alignment()));
+                    DapperMapUtil.alignmentName(text.alignment()));
         }
         return out.toString();
     }
@@ -583,7 +596,7 @@ public final class DapperMapSettingsPage
                 } catch (RuntimeException stoppedWorld) {
                     this.previewTimerPending.set(false);
                 }
-            }, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+            }, delayMs, TimeUnit.MILLISECONDS);
         } catch (RuntimeException rejected) {
             this.previewTimerPending.set(false); // Heartbeat stopped (plugin shutting down).
         }
@@ -600,6 +613,7 @@ public final class DapperMapSettingsPage
         super.onDismiss(ref, store);
     }
 
+    /** Highlights the active tab. */
     private void updateNavigationLabels(UICommandBuilder builder) {
         for (Tab tab : Tab.values()) {
             if (tab == Tab.SERVER && !this.adminMode) continue; // Hidden on the player page.
@@ -613,9 +627,10 @@ public final class DapperMapSettingsPage
 
     /** A tab's upper-case title ("INFO PANEL"); translations give their own capitals (Turkish dotted I). */
     private String tabTitle(Tab tab) {
-        return this.lang.get("tab." + tab.id, tab.label.toUpperCase(java.util.Locale.ROOT));
+        return this.lang.get("tab." + tab.id, tab.label.toUpperCase(Locale.ROOT));
     }
 
+    /** Creates Reset, Cancel, Apply and the Admin button. */
     private void bindFooterButtons(
             UICommandBuilder builder,
             UIEventBuilder events
@@ -671,12 +686,13 @@ public final class DapperMapSettingsPage
     /** Returns whether this page may edit the named player-setting permission. */
     private boolean hasSettingPermission(String permission) {
         if (this.adminMode || permission == null) return true;
-        java.util.Map<String, Boolean> memo = this.permissionMemo;
+        Map<String, Boolean> memo = this.permissionMemo;
         if (memo == null) return this.playerRef.hasPermission(DapperMapPermissions.player(permission));
         return memo.computeIfAbsent(permission,
                 node -> this.playerRef.hasPermission(DapperMapPermissions.player(node)));
     }
 
+    /** Whether this player may use a tab. */
     private boolean canOpenTab(Tab tab) {
         return switch (tab) {
             case COLOURS -> this.canEditAnyColour();
@@ -745,6 +761,7 @@ public final class DapperMapSettingsPage
         return SettingPermissions.merge(this::hasSettingPermission, target, source);
     }
 
+    /** Fills the list with the active tab's rows. */
     private void renderList(
             UICommandBuilder builder,
             UIEventBuilder events,
@@ -791,6 +808,7 @@ public final class DapperMapSettingsPage
         builder.set(selector + " #ValueLabel.Text", this.lang.get("row.disabled", "Disabled"));
     }
 
+    /** Adds an on/off switch row. */
     private void toggleRow(
             UICommandBuilder builder,
             UIEventBuilder events,
@@ -836,6 +854,7 @@ public final class DapperMapSettingsPage
         );
     }
 
+    /** Adds a row with a dropdown list, or its greyed-out form when unavailable. */
     private void dropdownRow(
             UICommandBuilder builder,
             UIEventBuilder events,
@@ -843,47 +862,40 @@ public final class DapperMapSettingsPage
             Row row,
             DynamicMinimapSetting settings
     ) {
-        String selector = "#DapperMapSettingsList[" + index + "]";
-
         if (isDropdownDisabled(row.id, settings)) {
             this.disabledRow(builder, index, row); // Non-interactive while its controlling filter is off.
             return;
         }
 
-        builder.append(
-                "#DapperMapSettingsList",
-                "Pages/DapperMapDropdownRow.ui"
-        );
-
-        builder.set(selector + " #RowLabel.Text", this.rowLabel(row));
-
-        builder.set(selector + " #RowDescription.Text", this.rowDescription(row.id));
-
-        String dropdownSelector = selector + " #ValueDropdown";
-
-        builder.set(dropdownSelector + ".Entries", dropdownEntries(row.id, settings));
-
-        builder.set(
-                dropdownSelector + ".Value",
-                dropdownValue(row.id, settings)
-        );
-
-        events.addEventBinding(
-                CustomUIEventBindingType.ValueChanged,
-                dropdownSelector,
-                EventData.of("Action", "dropdown_" + row.id)
-                        .append("@Value", dropdownSelector + ".Value"),
-                false
-        );
+        this.addDropdown(builder, events, index, row, this.rowDescription(row.id),
+                dropdownEntries(row.id, settings), dropdownValue(row.id, settings), "dropdown_");
     }
 
+    /**
+     * Adds one row with a dropdown list. Choosing an entry sends the action {@code actionPrefix}
+     * plus the row's id, with the entry's value.
+     */
+    private void addDropdown(UICommandBuilder builder, UIEventBuilder events, int index, Row row, String description,
+                             List<DropdownEntryInfo> entries, String value, String actionPrefix) {
+        String selector = "#DapperMapSettingsList[" + index + "]";
+        String dropdownSelector = selector + " #ValueDropdown";
+        builder.append("#DapperMapSettingsList", "Pages/DapperMapDropdownRow.ui");
+        builder.set(selector + " #RowLabel.Text", this.rowLabel(row));
+        builder.set(selector + " #RowDescription.Text", description);
+        builder.set(dropdownSelector + ".Entries", entries);
+        builder.set(dropdownSelector + ".Value", value);
+        events.addEventBinding(CustomUIEventBindingType.ValueChanged, dropdownSelector,
+                EventData.of("Action", actionPrefix + row.id).append("@Value", dropdownSelector + ".Value"), false);
+    }
+
+    /** Called by Hytale for every click or change on the page. World thread. */
     public void handleDataEvent(
             Ref<EntityStore> ref,
             Store<EntityStore> store,
-            Ev event
+            PageEvent event
     ) {
         // Permissions are still read fresh on every event, but each node only once per event.
-        this.permissionMemo = new java.util.HashMap<>();
+        this.permissionMemo = new HashMap<>();
         try {
             this.handleEvent(ref, store, event);
         } finally {
@@ -891,11 +903,15 @@ public final class DapperMapSettingsPage
         }
     }
 
-    private void handleEvent(Ref<EntityStore> ref, Store<EntityStore> store, Ev event) {
+    /**
+     * Carries out one page action, named by {@code event.action}: "cancel_settings",
+     * "apply_settings", "tab_...", "toggle_...", "dropdown_..." and so on. Changes go into the
+     * draft, never the saved settings, until Apply. Only the parts of the page that changed are sent
+     * back.
+     */
+    private void handleEvent(Ref<EntityStore> ref, Store<EntityStore> store, PageEvent event) {
         String action = event.action;
         this.previewWorld = store.getExternalData().getWorld();
-        // BetterMap cave availability is checked once in build(): it is a reflective plugin
-        // lookup, and cave mode cannot change while this page is open.
 
         if (this.adminMode && !this.playerRef.hasPermission(ADMIN_PERMISSION)) return;
         if ("cancel_settings".equals(action)) {
@@ -1081,7 +1097,7 @@ public final class DapperMapSettingsPage
             return;
         } else if ("colour_value".equals(action)) {
             if (event.colour == null) return;
-            int rgb = dev.scyphoz.dappermap.util.DapperMapUtil.rgb(event.colour);
+            int rgb = DapperMapUtil.rgb(event.colour);
             if (settings.colours.rgb(this.selectedColour) == rgb) return;
             settings.colours = settings.colours.with(this.selectedColour, rgb);
         } else if ("colour_reset".equals(action)) {
@@ -1089,13 +1105,7 @@ public final class DapperMapSettingsPage
         } else if ("colour_reset_all".equals(action)) {
             // Only the colours this player may change; locked ones keep their value.
             if (this.adminMode) settings.colours = new DynamicMinimapColours();
-            else {
-                DynamicMinimapColours colours = settings.colours;
-                for (Key key : Key.values()) {
-                    if (this.hasSettingPermission(SettingPermissions.forColour(key))) colours = colours.reset(key);
-                }
-                settings.colours = colours;
-            }
+            else settings.colours = SettingPermissions.resetColours(this::hasSettingPermission, settings.colours);
         } else if (action.startsWith("toggle_")) {
             rowId = action.substring("toggle_".length());
             disabledBefore = this.disabledRows(settings);
@@ -1139,7 +1149,7 @@ public final class DapperMapSettingsPage
             this.updatePositionSlider(builder, settings, "position_slider_x".equals(action) ? 0 : 1, previousX, previousY);
         } else if (action.startsWith("position_")) {
             this.updatePositionEditor(builder, settings, true);
-        } else if (rowId != null && java.util.Arrays.equals(disabledBefore, this.disabledRows(settings))
+        } else if (rowId != null && Arrays.equals(disabledBefore, this.disabledRows(settings))
                 && (entriesBefore == null || entriesBefore.equals(this.entryValues(rowId, settings)))) {
             // No other row changed state: update only this row instead of rebuilding the list.
             // A dropdown already shows its new value; a toggle needs its switch and state label.
@@ -1199,7 +1209,7 @@ public final class DapperMapSettingsPage
         if (!isIntegrationToggle(id)) builder.set(selector + " #StateLabel.Text", this.toggleStateLabel(id, settings));
     }
 
-    /** Flips an on/off row (also Map Shape, Map Rotation and Clock Format, which are shown as switches). */
+    /** Flips an on/off row (also Map Shape, Map Rotation and Time Format, which are shown as switches). */
     private void applyToggle(DynamicMinimapSetting settings, String id) {
         Row row = row(id);
         if (row == null || (row.kind != Kind.TOGGLE && row.kind != Kind.SWITCH) || isControlDisabled(id, settings)) return;
@@ -1232,12 +1242,6 @@ public final class DapperMapSettingsPage
         if (choice.key() == null) return choice.label();
         if (choice.key().startsWith("unit.")) return this.lang.format(choice.key(), choice.label(), "value", choice.value());
         return this.lang.get(choice.key(), choice.label());
-    }
-
-    /** True for a dropdown setting shown as a switch (it also accepts dropdown events). */
-    private static boolean isBooleanToggle(String id) {
-        Row row = row(id);
-        return row != null && row.kind == Kind.SWITCH;
     }
 
     /** A switch row's state (field value 1); false for every other row. */
@@ -1304,7 +1308,7 @@ public final class DapperMapSettingsPage
             DapperMap.applyTerrainColours(this.draftTerrainColours);
             this.sessions.redrawAllTerrain();
         }
-        if (this.draftLimits == null || java.util.Arrays.equals(this.draftLimits, this.config.limits())) return;
+        if (this.draftLimits == null || Arrays.equals(this.draftLimits, this.config.limits())) return;
         this.config.setLimits(this.draftLimits);
         DapperMap.saveConfig();
         this.sessions.refreshLiveSettings(); // Players' saved settings are not changed.
@@ -1312,27 +1316,15 @@ public final class DapperMapSettingsPage
 
     /** "Fast", "512 px", "128 blocks" or "32": a limit value as the page shows it. */
     private String limitLabel(DapperMapConfig.Limit limit, int value) {
-        return switch (limit) {
-            case SPEED -> this.displaySpeed(value);
-            case RESOLUTION -> this.lang.format("unit.px", value + limit.unit, "value", value);
-            case ZOOM -> this.lang.format("unit.blocks", value + limit.unit, "value", value);
-            case CAVES -> value == 1 ? this.lang.get("limit.caves.allowed_all", "Allowed")
-                    : this.lang.get("limit.caves.off_all", "Off for everyone");
-            default -> Integer.toString(value); // Creature counts have no unit.
-        };
+        if (limit != DapperMapConfig.Limit.CAVES) return limit.text(value, this.lang);
+        return value == 1 ? this.lang.get("limit.caves.allowed_all", "Allowed")
+                : this.lang.get("limit.caves.off_all", "Off for everyone");
     }
 
     /** Admin dropdown for one server limit; the "no limit" value is labelled as such. */
     private void limitRow(UICommandBuilder builder, UIEventBuilder events, int index, Row row) {
-        String selector = "#DapperMapSettingsList[" + index + "]";
-        builder.append("#DapperMapSettingsList", "Pages/DapperMapDropdownRow.ui");
-        builder.set(selector + " #RowLabel.Text", this.rowLabel(row));
-        builder.set(selector + " #RowDescription.Text", this.description(row.id));
-        String dropdownSelector = selector + " #ValueDropdown";
-        builder.set(dropdownSelector + ".Entries", this.limitEntries(row.id));
-        builder.set(dropdownSelector + ".Value", Integer.toString(this.draftLimits[DapperMapConfig.Limit.byAdminRow(row.id).ordinal()]));
-        events.addEventBinding(CustomUIEventBindingType.ValueChanged, dropdownSelector,
-                EventData.of("Action", "dropdown_" + row.id).append("@Value", dropdownSelector + ".Value"), false);
+        this.addDropdown(builder, events, index, row, this.description(row.id), this.limitEntries(row.id),
+                Integer.toString(this.draftLimits[DapperMapConfig.Limit.byAdminRow(row.id).ordinal()]), "dropdown_");
     }
 
     /** Admin dropdown entries for one limit: the player row's choices, with the widest marked "(no limit)". */
@@ -1358,19 +1350,12 @@ public final class DapperMapSettingsPage
 
     /** Admin dropdown for the server-wide terrain colour reduction ("Off" sends exact colours). */
     private void terrainColoursRow(UICommandBuilder builder, UIEventBuilder events, int index, Row row) {
-        String selector = "#DapperMapSettingsList[" + index + "]";
-        builder.append("#DapperMapSettingsList", "Pages/DapperMapDropdownRow.ui");
-        builder.set(selector + " #RowLabel.Text", this.rowLabel(row));
-        builder.set(selector + " #RowDescription.Text", this.description(row.id));
-        String dropdownSelector = selector + " #ValueDropdown";
         List<DropdownEntryInfo> entries = new ArrayList<>();
         for (int value : this.terrainColourChoices())
             entries.add(entry(value == 0 ? this.lang.get("terrain.off", "Off (exact colours)")
                     : this.lang.format("terrain.colours", "{value} colours", "value", value), Integer.toString(value)));
-        builder.set(dropdownSelector + ".Entries", entries);
-        builder.set(dropdownSelector + ".Value", Integer.toString(this.draftTerrainColours));
-        events.addEventBinding(CustomUIEventBindingType.ValueChanged, dropdownSelector,
-                EventData.of("Action", "dropdown_" + row.id).append("@Value", dropdownSelector + ".Value"), false);
+        this.addDropdown(builder, events, index, row, this.description(row.id), entries,
+                Integer.toString(this.draftTerrainColours), "dropdown_");
     }
 
     /** The offered colour counts, plus a hand-edited config value so the dropdown can show it. */
@@ -1432,7 +1417,7 @@ public final class DapperMapSettingsPage
     }
 
     private static int clampPercent(int value) {
-        return dev.scyphoz.dappermap.util.DapperMapUtil.clamp(value, DynamicMinimapSetting.POSITION_MIN, DynamicMinimapSetting.POSITION_MAX);
+        return DapperMapUtil.clamp(value, DynamicMinimapSetting.POSITION_MIN, DynamicMinimapSetting.POSITION_MAX);
     }
 
     /** The texture resolutions offered by the page, as a sorted set the current value can join. */
@@ -1442,6 +1427,7 @@ public final class DapperMapSettingsPage
         return values;
     }
 
+    /** The nearest of the three positions the buttons offer: 0, 50 or 100 percent. */
     private static int nearestPositionStop(int value) {
         if (value < 25) return 0;
         if (value > 75) return 100;
@@ -1453,7 +1439,7 @@ public final class DapperMapSettingsPage
         String vertical = y < 25 ? "TOP" : (y > 75 ? "BOTTOM" : "MIDDLE");
         String horizontal = x < 25 ? "LEFT" : (x > 75 ? "RIGHT" : "CENTRE");
         String english = "MIDDLE".equals(vertical) && "CENTRE".equals(horizontal) ? "CENTRE" : vertical + " " + horizontal;
-        return this.lang.get("position.name." + (vertical + "_" + horizontal).toLowerCase(java.util.Locale.ROOT), english);
+        return this.lang.get("position.name." + (vertical + "_" + horizontal).toLowerCase(Locale.ROOT), english);
     }
 
     /** Quick placement button name ("TOP LEFT", "TOP", "CENTRE"); key "position.button.<v>_<h>". */
@@ -1465,12 +1451,6 @@ public final class DapperMapSettingsPage
         else if (y > 75) english = x < 25 ? "BOTTOM LEFT" : (x > 75 ? "BOTTOM RIGHT" : "BOTTOM");
         else english = x < 25 ? "LEFT" : (x > 75 ? "RIGHT" : "CENTRE");
         return this.lang.get("position.button." + vertical + "_" + horizontal, english);
-    }
-
-    /** "Very fast" .. "Slow"; anything out of range reads as Normal. */
-    private String displaySpeed(int speed) {
-        int index = speed >= 0 && speed < DapperMapConfig.SPEED_LABELS.length ? speed : 2;
-        return this.lang.get("choice.speed." + index, DapperMapConfig.SPEED_LABELS[index]);
     }
 
     /** The row with this id, or null (headers included; ids are unique). */
@@ -1557,15 +1537,8 @@ public final class DapperMapSettingsPage
     /** The area dropdown row of a Font/Marker Size section. */
     private void areaRow(UICommandBuilder builder, UIEventBuilder events, int index, Row row,
                          DynamicMinimapSetting settings, SizeGroup group) {
-        String selector = "#DapperMapSettingsList[" + index + "]";
-        builder.append("#DapperMapSettingsList", "Pages/DapperMapDropdownRow.ui");
-        builder.set(selector + " #RowLabel.Text", this.rowLabel(row));
-        builder.set(selector + " #RowDescription.Text", this.description(row.id));
-        String dropdownSelector = selector + " #ValueDropdown";
-        builder.set(dropdownSelector + ".Entries", this.areaEntries(group));
-        builder.set(dropdownSelector + ".Value", this.selectedArea(group).id());
-        events.addEventBinding(CustomUIEventBindingType.ValueChanged, dropdownSelector,
-                EventData.of("Action", "area_" + row.id).append("@Value", dropdownSelector + ".Value"), false);
+        this.addDropdown(builder, events, index, row, this.description(row.id), this.areaEntries(group),
+                this.selectedArea(group).id(), "area_");
     }
 
     /** The size slider row of a Font/Marker Size section, showing the selected area's size. */
@@ -1587,7 +1560,7 @@ public final class DapperMapSettingsPage
      * are re-sent). Slider: the stop's percentage is stored in the selected area's setting and
      * only the value label is re-sent. Returns false when nothing changed.
      */
-    private boolean handleSizeEvent(UICommandBuilder builder, String action, Ev event, DynamicMinimapSetting settings) {
+    private boolean handleSizeEvent(UICommandBuilder builder, String action, PageEvent event, DynamicMinimapSetting settings) {
         boolean area = action.startsWith("area_");
         SizeGroup group = sizeGroup(action.substring(area ? "area_".length() : "scale_".length()));
         if (group == null || isDropdownDisabled(group.areaRow(), settings)) return false;
@@ -1605,7 +1578,7 @@ public final class DapperMapSettingsPage
         }
         SizeArea selected = this.selectedArea(group);
         if (selected == null) return false;
-        int stop = dev.scyphoz.dappermap.util.DapperMapUtil.clamp(event.sliderValue, 0, group.stops().length - 1);
+        int stop = DapperMapUtil.clamp(event.sliderValue, 0, group.stops().length - 1);
         int value = group.stops()[stop];
         if (selected.field().get(settings) == value) return false;
         selected.field().set(settings, value);
@@ -1633,7 +1606,7 @@ public final class DapperMapSettingsPage
     }
 
     /** English unit templates by unit key ("unit.<name>" in dappermap.lang). */
-    private static final java.util.Map<String, String> UNITS = java.util.Map.of(
+    private static final Map<String, String> UNITS = Map.of(
             "blocks", "{value} blocks", "px", "{value} px", "percent", "{value}%");
 
     /**
@@ -1645,6 +1618,7 @@ public final class DapperMapSettingsPage
         private volatile List<Choice> cached = List.of();
         private volatile long cachedMinute = Long.MIN_VALUE;
 
+        /** Every region with its current UTC offset, west to east; rebuilt at most once a minute. */
         public List<Choice> choices(int current) {
             long now = System.currentTimeMillis(), minute = now / 60_000L;
             if (minute == this.cachedMinute) return this.cached;
@@ -1682,8 +1656,8 @@ public final class DapperMapSettingsPage
     private static Options choices(String set, Choice... choices) {
         Choice[] keyed = new Choice[choices.length];
         for (int i = 0; i < choices.length; i++) {
-            Choice c = choices[i];
-            keyed[i] = new Choice(c.label(), c.value(), c.fieldValue(), c.state(), set == null ? null : "choice." + set + "." + c.value());
+            Choice choice = choices[i];
+            keyed[i] = new Choice(choice.label(), choice.value(), choice.fieldValue(), choice.state(), set == null ? null : "choice." + set + "." + choice.value());
         }
         return new Fixed(List.of(keyed));
     }
@@ -1711,7 +1685,7 @@ public final class DapperMapSettingsPage
     }
 
     private static final List<Row> ROW_LIST = new ArrayList<>();
-    private static final java.util.Map<String, Row> ROW_BY_ID = new java.util.HashMap<>();
+    private static final Map<String, Row> ROW_BY_ID = new HashMap<>();
     /** Tab of the rows being added (static initialisation only). */
     private static Tab addingTab;
 
@@ -1730,9 +1704,9 @@ public final class DapperMapSettingsPage
     }
 
     static {
-        DynamicMinimapSetting.Field F_ENTITIES = DynamicMinimapSetting.Field.SHOW_ENTITIES;
-        DynamicMinimapSetting.Field F_PLAYERS = DynamicMinimapSetting.Field.SHOW_OTHER_PLAYERS;
-        DynamicMinimapSetting.Field F_PANEL = DynamicMinimapSetting.Field.INFO_PANEL_ENABLED;
+        DynamicMinimapSetting.Field showCreatures = DynamicMinimapSetting.Field.SHOW_ENTITIES;
+        DynamicMinimapSetting.Field showPlayers = DynamicMinimapSetting.Field.SHOW_OTHER_PLAYERS;
+        DynamicMinimapSetting.Field showPanel = DynamicMinimapSetting.Field.INFO_PANEL_ENABLED;
         // Display tab: appearance, then the compass ring, then the settings that cost server work.
         addingTab = Tab.DISPLAY;
         row("enabled", "Minimap", Kind.TOGGLE, DynamicMinimapSetting.Field.ENABLED, null, "Show or hide your minimap.");
@@ -1784,51 +1758,51 @@ public final class DapperMapSettingsPage
                 "Fewer colours make smaller terrain images (less data sent to players) but can shift map colours. Off sends exact colours.");
         // Info Panel tab: every row but the panel switch needs the panel on.
         addingTab = Tab.INTERFACE;
-        row("info_panel", "Info Panel", Kind.TOGGLE, F_PANEL, null, "Show or hide the Info Panel while keeping the minimap visible.");
+        row("info_panel", "Info Panel", Kind.TOGGLE, showPanel, null, "Show or hide the Info Panel while keeping the minimap visible.");
         row("panel_position", "Info Panel Position", Kind.DROPDOWN, DynamicMinimapSetting.Field.INFO_PANEL_POSITION,
                 indexed("panel_position", new String[]{"Right", "Left", "Above", "Below"}, DynamicMinimapSetting.INFO_RIGHT,
                         DynamicMinimapSetting.INFO_LEFT, DynamicMinimapSetting.INFO_ABOVE, DynamicMinimapSetting.INFO_BELOW),
-                "Choose which side of the map the Info Panel sits on.", F_PANEL);
+                "Choose which side of the map the Info Panel sits on.", showPanel);
         row("panel_alignment", "Info Panel Alignment", Kind.DROPDOWN, DynamicMinimapSetting.Field.INFO_PANEL_TEXT_ALIGNMENT,
                 indexed("panel_alignment", new String[]{"Left", "Centre", "Right"}, DynamicMinimapSetting.INFO_ALIGN_LEFT,
                         DynamicMinimapSetting.INFO_ALIGN_CENTER, DynamicMinimapSetting.INFO_ALIGN_RIGHT),
-                "Align the Info Panel text left, centre or right.", F_PANEL);
+                "Align the Info Panel text left, centre or right.", showPanel);
         // Markers tab: player and creature details need their markers on.
         addingTab = Tab.MARKERS;
         header("section_players", "PLAYERS");
-        row("players", "Player Markers", Kind.SWITCH, F_PLAYERS, ON_OFF, "Show nearby players on your minimap.");
+        row("players", "Player Markers", Kind.SWITCH, showPlayers, ON_OFF, "Show nearby players on your minimap.");
         row("player_style", "Player Marker Style", Kind.DROPDOWN, DynamicMinimapSetting.Field.PLAYER_ICONS, ICONS_DOTS,
-                "Show players as head icons or as dots.", F_PLAYERS);
+                "Show players as head icons or as dots.", showPlayers);
         row("player_helmets", "Player Icon Helmets", Kind.SWITCH, DynamicMinimapSetting.Field.PLAYER_ICON_HELMETS, ON_OFF,
-                "Show the helmet each player wears on their icon.", F_PLAYERS, DynamicMinimapSetting.Field.PLAYER_ICONS);
+                "Show the helmet each player wears on their icon.", showPlayers, DynamicMinimapSetting.Field.PLAYER_ICONS);
         header("section_creatures", "CREATURES");
-        row("entities", "Creature Markers", Kind.SWITCH, F_ENTITIES, ON_OFF, "Show nearby creatures on your minimap.");
+        row("entities", "Creature Markers", Kind.SWITCH, showCreatures, ON_OFF, "Show nearby creatures on your minimap.");
         row("creature_style", "Creature Marker Style", Kind.DROPDOWN, DynamicMinimapSetting.Field.CREATURE_ICONS, ICONS_DOTS,
-                "Show creatures as face icons or as threat-coloured dots.", F_ENTITIES);
+                "Show creatures as face icons or as threat-coloured dots.", showCreatures);
         row("creature_filter", "Creature Filter", Kind.DROPDOWN, DynamicMinimapSetting.Field.HOSTILE_CREATURES_ONLY,
                 choices("creature_filter", off("All", "all", null), on("Hostile Only", "hostile", null)),
-                "Show all creatures, or only hostile and attacking ones.", F_ENTITIES);
+                "Show all creatures, or only hostile and attacking ones.", showCreatures);
         row("creature_limit", "Creature Marker Limit", Kind.DROPDOWN, DynamicMinimapSetting.Field.CREATURE_MARKER_LIMIT,
                 indexed(null, new String[]{"16", "32", "64"}, DynamicMinimapSetting.CREATURE_LIMITS),
-                "Show up to 16, 32 or 64 nearby creatures, prioritising the nearest.", F_ENTITIES);
+                "Show up to 16, 32 or 64 nearby creatures, prioritising the nearest.", showCreatures);
         row("height", "Creature Height Filter", Kind.SWITCH, DynamicMinimapSetting.Field.LIMIT_MOB_HEIGHT, ON_OFF,
-                "Hide creatures far above or below you.", F_ENTITIES);
-        int[] heights = steps(8, DynamicMinimapSetting.HEIGHT_RANGE_MAX, 8);
-        int[] vrange = new int[heights.length + 1];
-        vrange[0] = DynamicMinimapSetting.HEIGHT_RANGE_MIN;
-        System.arraycopy(heights, 0, vrange, 1, heights.length);
+                "Hide creatures far above or below you.", showCreatures);
+        int[] stepsFromEight = steps(8, DynamicMinimapSetting.HEIGHT_RANGE_MAX, 8);
+        int[] heightRangeChoices = new int[stepsFromEight.length + 1];
+        heightRangeChoices[0] = DynamicMinimapSetting.HEIGHT_RANGE_MIN;
+        System.arraycopy(stepsFromEight, 0, heightRangeChoices, 1, stepsFromEight.length);
         row("vrange", "Height Filter Range", Kind.DROPDOWN, DynamicMinimapSetting.Field.MOB_VERTICAL_RANGE,
-                new Numbers(vrange, "blocks"), "How far above and below you creatures are shown.",
-                F_ENTITIES, DynamicMinimapSetting.Field.LIMIT_MOB_HEIGHT);
+                new Numbers(heightRangeChoices, "blocks"), "How far above and below you creatures are shown.",
+                showCreatures, DynamicMinimapSetting.Field.LIMIT_MOB_HEIGHT);
         row("dynamic_size", "Dynamic Creature Marker Size", Kind.SWITCH, DynamicMinimapSetting.Field.DYNAMIC_CREATURE_SIZE,
-                ON_OFF, "Draw creatures smaller the further above or below you they are.", F_ENTITIES);
+                ON_OFF, "Draw creatures smaller the further above or below you they are.", showCreatures);
         row("critters", "Critter Markers", Kind.DROPDOWN, DynamicMinimapSetting.Field.CRITTER_FILTER,
                 indexed("critters", new String[]{"Show All", "Hide Ground", "Hide Flying", "Hide Both"},
                         DynamicMinimapSetting.CRITTERS_SHOW, DynamicMinimapSetting.CRITTERS_HIDE_GROUND,
                         DynamicMinimapSetting.CRITTERS_HIDE_FLYING, DynamicMinimapSetting.CRITTERS_HIDE_BOTH),
-                "Hide harmless ground critters (mice, frogs), flying critters (birds, bats), or both.", F_ENTITIES);
+                "Hide harmless ground critters (mice, frogs), flying critters (birds, bats), or both.", showCreatures);
         row("memories", "Uncollected Memories", Kind.SWITCH, DynamicMinimapSetting.Field.MEMORY_HINTS, ON_OFF,
-                "Slowly flash creatures that still have a memory for you to collect.", F_ENTITIES);
+                "Slowly flash creatures that still have a memory for you to collect.", showCreatures);
         header("section_other", "OTHER");
         row("death", "Death Markers", Kind.SWITCH, DynamicMinimapSetting.Field.SHOW_DEATH_MARKER, ON_OFF,
                 "Show death markers on your minimap.");
@@ -1840,25 +1814,25 @@ public final class DapperMapSettingsPage
         addingTab = Tab.INTERFACE;
         header("section_3", "INFORMATION");
         row("coordinates", "Coordinates", Kind.SWITCH, DynamicMinimapSetting.Field.SHOW_COORDINATES, ON_OFF,
-                "Show your current world coordinates.", F_PANEL);
+                "Show your current world coordinates.", showPanel);
         row("compass", "Bearing", Kind.SWITCH, DynamicMinimapSetting.Field.SHOW_COMPASS, ON_OFF,
-                "Show the direction you are facing.", F_PANEL);
+                "Show the direction you are facing.", showPanel);
         row("clock", "World Time", Kind.SWITCH, DynamicMinimapSetting.Field.SHOW_CLOCK, ON_OFF,
-                "Show the current time in your Hytale world.", F_PANEL);
+                "Show the current time in your Hytale world.", showPanel);
         row("world_time_format", "World Time Format", Kind.SWITCH, DynamicMinimapSetting.Field.CLOCK_24_HOUR,
                 choices("clock_format", on("24-hour", "true", "24 HOUR"), off("12-hour", "false", "12 HOUR")),
-                "Choose a 12-hour or 24-hour clock for World Time.", F_PANEL, DynamicMinimapSetting.Field.SHOW_CLOCK);
+                "Choose a 12-hour or 24-hour clock for World Time.", showPanel, DynamicMinimapSetting.Field.SHOW_CLOCK);
         row("local_time", "Local Time", Kind.SWITCH, DynamicMinimapSetting.Field.SHOW_LOCAL_TIME, ON_OFF,
-                "Show the real-world time for your region.", F_PANEL);
+                "Show the real-world time for your region.", showPanel);
         row("local_time_zone", "Local Time Region", Kind.DROPDOWN, DynamicMinimapSetting.Field.LOCAL_TIME_ZONE,
                 new TimeZones(), "Choose your region. Daylight saving is applied automatically.",
-                F_PANEL, DynamicMinimapSetting.Field.SHOW_LOCAL_TIME);
+                showPanel, DynamicMinimapSetting.Field.SHOW_LOCAL_TIME);
         // Local Time has its own 12/24-hour switch (same choices and translations as World Time Format).
         row("local_time_format", "Local Time Format", Kind.SWITCH, DynamicMinimapSetting.Field.LOCAL_CLOCK_24_HOUR,
                 choices("clock_format", on("24-hour", "true", "24 HOUR"), off("12-hour", "false", "12 HOUR")),
-                "Choose a 12-hour or 24-hour clock for Local Time.", F_PANEL, DynamicMinimapSetting.Field.SHOW_LOCAL_TIME);
+                "Choose a 12-hour or 24-hour clock for Local Time.", showPanel, DynamicMinimapSetting.Field.SHOW_LOCAL_TIME);
         row("biome", "Region", Kind.SWITCH, DynamicMinimapSetting.Field.SHOW_BIOME, ON_OFF,
-                "Show the name of the region you are in.", F_PANEL);
+                "Show the name of the region you are in.", showPanel);
         // Integrations tab: BetterMap rows also need BetterMap installed (isDropdownDisabled).
         addingTab = Tab.INTEGRATIONS;
         header("section_4", "HYTALE");
@@ -1872,14 +1846,14 @@ public final class DapperMapSettingsPage
                 DynamicMinimapSetting.Field.BETTERMAP_ENABLED);
         addingTab = null;
         ROWS = ROW_LIST.toArray(new Row[0]);
-        java.util.Set<String> dropdowns = new java.util.HashSet<>();
+        Set<String> dropdowns = new HashSet<>();
         for (Row row : ROWS) if ((row.kind == Kind.DROPDOWN || row.kind == Kind.SWITCH) && row.tab != Tab.SERVER) dropdowns.add(row.id);
-        DROPDOWN_IDS = java.util.Set.copyOf(dropdowns);
+        DROPDOWN_IDS = Set.copyOf(dropdowns);
     }
 
-    public static final class Ev {
+    public static final class PageEvent {
 
-        public static final BuilderCodec<Ev> CODEC;
+        public static final BuilderCodec<PageEvent> CODEC;
 
         private String action = "";
         private String value = "";
@@ -1889,21 +1863,21 @@ public final class DapperMapSettingsPage
         /** Position slider values sent with Apply (null when absent). */
         private Integer posX, posY;
 
-        public Ev() {
+        public PageEvent() {
         }
 
         static {
-            CODEC = BuilderCodec.builder(Ev.class, Ev::new)
+            CODEC = BuilderCodec.builder(PageEvent.class, PageEvent::new)
                     .append(
                             new KeyedCodec<>(
                                     "Action",
                                     Codec.STRING,
                                     true
                             ),
-                            (ev, value) ->
-                                    ev.action = value,
-                            ev ->
-                                    ev.action
+                            (event, value) ->
+                                    event.action = value,
+                            event ->
+                                    event.action
                     )
                     .add()
                     .append(
@@ -1912,18 +1886,18 @@ public final class DapperMapSettingsPage
                                     Codec.STRING,
                                     true
                             ),
-                            (ev, value) ->
-                                    ev.value = value,
-                            ev ->
-                                    ev.value
+                            (event, value) ->
+                                    event.value = value,
+                            event ->
+                                    event.value
                     )
                     .add()
-                    .append(new KeyedCodec<>("@Target", Codec.STRING, true), (ev, value) -> ev.target = value, ev -> ev.target).add()
-                    .append(new KeyedCodec<>("@Colour", new ColorCodec(), true), (ev, value) -> ev.colour = value, ev -> ev.colour).add()
+                    .append(new KeyedCodec<>("@Target", Codec.STRING, true), (event, value) -> event.target = value, event -> event.target).add()
+                    .append(new KeyedCodec<>("@Colour", new ColorCodec(), true), (event, value) -> event.colour = value, event -> event.colour).add()
                     .append(new KeyedCodec<>("@SliderValue", Codec.INTEGER, true),
-                            (ev, value) -> ev.sliderValue = value, ev -> ev.sliderValue).add()
-                    .append(new KeyedCodec<>("@PosX", Codec.INTEGER, true), (ev, value) -> ev.posX = value, ev -> ev.posX).add()
-                    .append(new KeyedCodec<>("@PosY", Codec.INTEGER, true), (ev, value) -> ev.posY = value, ev -> ev.posY).add()
+                            (event, value) -> event.sliderValue = value, event -> event.sliderValue).add()
+                    .append(new KeyedCodec<>("@PosX", Codec.INTEGER, true), (event, value) -> event.posX = value, event -> event.posX).add()
+                    .append(new KeyedCodec<>("@PosY", Codec.INTEGER, true), (event, value) -> event.posY = value, event -> event.posY).add()
                     .build();
         }
     }

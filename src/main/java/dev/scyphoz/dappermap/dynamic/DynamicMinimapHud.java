@@ -1,16 +1,26 @@
 package dev.scyphoz.dappermap.dynamic;
 
-import static dev.scyphoz.dappermap.dynamic.DynamicMinimapColours.Key.*;
-
+import com.hypixel.hytale.protocol.packets.interface_.CustomHud;
+import com.hypixel.hytale.protocol.packets.interface_.CustomUICommand;
+import com.hypixel.hytale.protocol.packets.interface_.CustomUICommandType;
 import com.hypixel.hytale.server.core.entity.entities.player.hud.CustomUIHud;
 import com.hypixel.hytale.server.core.ui.Anchor;
 import com.hypixel.hytale.server.core.ui.Value;
 import com.hypixel.hytale.server.core.ui.builder.UICommandBuilder;
 import com.hypixel.hytale.server.core.universe.PlayerRef;
 import dev.scyphoz.dappermap.util.DapperMapUtil;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+
+import static dev.scyphoz.dappermap.dynamic.DynamicMinimapColours.Key.*;
 
 /**
  * Owns the client-side HUD tree and applies small UI updates without rebuilding the
@@ -40,31 +50,32 @@ public final class DynamicMinimapHud extends CustomUIHud {
 
     /**
      * Client-side state of one marker layer. Each layer has its own compact slot indices,
-     * so dots and edge icons no longer reserve an element in each other's layer.
+     * so dots and edge icons never reserve an element in each other's layer.
      */
     private static final class MarkerLayer {
-        final boolean fixed;
+        final boolean edgeTracked;
         final String elementPrefix;
         final String[] selectors;
         /** Property selectors built once, so marker updates don't concatenate strings. */
-        final String[] anchorSel, assetSel, visibleSel;
+        final String[] anchorSelectors, assetSelectors, visibleSelectors;
         final String[] path;
         final boolean[] visible;
         final int[] left, top, size;
         int active;
 
-        MarkerLayer(boolean fixed, int capacity, String elementPrefix, String selectorPrefix) {
-            this.fixed = fixed;
+        /** Builds the layer's element names once, as they are used on every update. */
+        MarkerLayer(boolean edgeTracked, int capacity, String elementPrefix, String selectorPrefix) {
+            this.edgeTracked = edgeTracked;
             this.elementPrefix = elementPrefix;
             this.selectors = new String[capacity];
-            this.anchorSel = new String[capacity];
-            this.assetSel = new String[capacity];
-            this.visibleSel = new String[capacity];
+            this.anchorSelectors = new String[capacity];
+            this.assetSelectors = new String[capacity];
+            this.visibleSelectors = new String[capacity];
             for (int i = 0; i < capacity; i++) {
                 this.selectors[i] = selectorPrefix + elementPrefix + i;
-                this.anchorSel[i] = this.selectors[i] + ".Anchor";
-                this.assetSel[i] = this.selectors[i] + ".AssetPath";
-                this.visibleSel[i] = this.selectors[i] + ".Visible";
+                this.anchorSelectors[i] = this.selectors[i] + ".Anchor";
+                this.assetSelectors[i] = this.selectors[i] + ".AssetPath";
+                this.visibleSelectors[i] = this.selectors[i] + ".Visible";
             }
             this.path = new String[capacity];
             this.visible = new boolean[capacity];
@@ -75,8 +86,8 @@ public final class DynamicMinimapHud extends CustomUIHud {
 
         /** Forget what the client shows so the next update rebinds every used slot. */
         void forget() {
-            java.util.Arrays.fill(this.path, null);
-            java.util.Arrays.fill(this.visible, false);
+            Arrays.fill(this.path, null);
+            Arrays.fill(this.visible, false);
         }
     }
 
@@ -99,18 +110,19 @@ public final class DynamicMinimapHud extends CustomUIHud {
     // The map/panel geometry (panel size, gaps, rows) lives in DynamicMinimapRenderer.HudLayout.
 
     private record InitialOverlayKey(int size, int shape, int resolution, boolean panel, int position,
-                                     int alignment, boolean coords, boolean compass, boolean clock,
-                                     boolean biome, boolean localTime, DynamicMinimapColours colours, int markings,
+                                     boolean coords, boolean compass, boolean clock, boolean biome,
+                                     boolean localTime, DynamicMinimapColours colours, int markings,
                                      int panelText) {}
     /** First overlay per HUD set-up; least recently used dropped beyond 32 (was cleared wholesale at 16). */
-    private static final java.util.Map<InitialOverlayKey, DynamicMinimapRenderer.NativeHudParts> INITIAL_OVERLAYS =
+    private static final Map<InitialOverlayKey, DynamicMinimapRenderer.NativeHudParts> INITIAL_OVERLAYS =
             DapperMapUtil.lruMap(32, true);
 
+    /** The settings that change the first overlay's images; players who share them share the images. */
     private static InitialOverlayKey initialOverlayKey(DynamicMinimapSetting settings) {
         return new InitialOverlayKey(settings.sizePixels, settings.shape,
-                // Alignment 0: the panel image is text-free, so alignment never changes it.
+                // Text alignment isn't here: the panel image has no text in it.
                 settings.textureResolution, settings.infoPanelShown(), settings.infoPanelPosition,
-                0, settings.showCoordinates, settings.showCompass,
+                settings.showCoordinates, settings.showCompass,
                 settings.showClock, settings.showBiome, settings.showLocalTime, settings.colours, settings.compassMarkings(),
                 settings.panelTextKey()); // Font Size changes the panel's size.
     }
@@ -120,9 +132,9 @@ public final class DynamicMinimapHud extends CustomUIHud {
         InitialOverlayKey key = initialOverlayKey(settings);
         var ready = INITIAL_OVERLAYS.get(key);
         if (ready != null) return ready;
-        var png = DynamicMinimapRenderer.renderNativeHudParts(settings, settings.sizePixels, 0.0D);
-        if (png != null) INITIAL_OVERLAYS.put(key, png);
-        return png;
+        var parts = DynamicMinimapRenderer.renderNativeHudParts(settings, settings.sizePixels, 0.0D);
+        if (parts != null) INITIAL_OVERLAYS.put(key, parts);
+        return parts;
     }
 
     /** True when a new HUD with these settings can be shown without drawing on the world thread. */
@@ -142,7 +154,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
 
     private final PlayerRef ownerRef;
     private final Consumer<Runnable> worldExecute;
-    private final java.util.function.BooleanSupplier renderingAllowed;
+    private final BooleanSupplier renderingAllowed;
     private volatile boolean overlayRenderQueued;
     private volatile boolean overlayDirty;
     private long overlayGeneration;
@@ -173,7 +185,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
         var commands = builder.getCommands();
         boolean structural = clear;
         for (var command : commands)
-            structural |= command.type != com.hypixel.hytale.protocol.packets.interface_.CustomUICommandType.Set;
+            structural |= command.type != CustomUICommandType.Set;
         if (structural) {
             if (clear) pendingCommands.clear(); else flushPendingCommands();
             super.update(clear, builder);
@@ -183,24 +195,26 @@ public final class DynamicMinimapHud extends CustomUIHud {
         }
     }
 
+    /** Sends every queued HUD change to the player in one packet. World thread. */
     void flushPendingCommands() {
         if (pendingCommands.size() == 0) return;
         var commands = pendingCommands.drain();
         if (commands.length > 0) this.getPlayerRef().getPacketHandler().writeNoCache(
-                new com.hypixel.hytale.protocol.packets.interface_.CustomHud(
+                new CustomHud(
                         this.getKey(), this.getZOrder(), false, commands));
     }
 
     static final class HudCommandBatch {
-        private final java.util.LinkedHashMap<String, com.hypixel.hytale.protocol.packets.interface_.CustomUICommand> latest
-                = new java.util.LinkedHashMap<>();
-        void add(com.hypixel.hytale.protocol.packets.interface_.CustomUICommand[] commands) {
+        private final LinkedHashMap<String, CustomUICommand> latest
+                = new LinkedHashMap<>();
+        void add(CustomUICommand[] commands) {
             for (var command : commands) latest.put(command.selector, command);
         }
         int size() { return latest.size(); }
         void clear() { latest.clear(); }
-        com.hypixel.hytale.protocol.packets.interface_.CustomUICommand[] drain() {
-            var result = latest.values().toArray(com.hypixel.hytale.protocol.packets.interface_.CustomUICommand[]::new);
+        /** Takes every queued command, leaving the queue empty. */
+        CustomUICommand[] drain() {
+            var result = latest.values().toArray(CustomUICommand[]::new);
             clear();
             return result;
         }
@@ -214,6 +228,10 @@ public final class DynamicMinimapHud extends CustomUIHud {
         this.flushPendingCommands();
     }
 
+    /**
+     * Forgets which images the client shows (new world, or its images were dropped), so they are all
+     * delivered again.
+     */
     public void invalidateVisualAssets() {
         ++this.overlayGeneration;
         this.displayedOverlayPath = null;
@@ -262,8 +280,14 @@ public final class DynamicMinimapHud extends CustomUIHud {
     /** Headings and compass letters in the player's language (replaced by setText on a language change). */
     private DynamicMinimapRenderer.HudText text;
 
+    /** The client path of one player's locator arrow, for one heading and colour. */
+    static String selfArrowPath(String playerSlug, DynamicMinimapColours colours, int bucket) {
+        return "UI/DapperMap/self-" + playerSlug + "-" + colours.arrowKey() + "-" + bucket + ".png";
+    }
+
+    /** Prepares a HUD for one player without sending anything; {@link #show} puts it on screen. */
     public DynamicMinimapHud(PlayerRef playerRef, DynamicMinimapSetting settings,
-                             Consumer<Runnable> worldExecute, java.util.function.BooleanSupplier renderingAllowed) {
+                             Consumer<Runnable> worldExecute, BooleanSupplier renderingAllowed) {
         super(playerRef, KEY);
         this.text = DynamicMinimapRenderer.HudText.of(DapperMapUtil.Lang.of(playerRef));
         this.ownerRef = playerRef;
@@ -278,7 +302,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
         this.selfSize = this.settings.selfArrowSize(this.logicalUiSize);
         this.slug = DapperMapUtil.playerSlug(this.uuid);
         this.blankPath = "UI/DapperMap/blank-" + this.slug + ".png";
-        this.selfPath = "UI/DapperMap/self-" + this.slug + "-" + this.settings.colours.arrowKey() + "-0.png";
+        this.selfPath = selfArrowPath(this.slug, this.settings.colours, 0);
         this.terrainPath = this.blankPath;
         this.updateStaticAssetPaths();
     }
@@ -300,7 +324,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
         return new DynamicMinimapRenderer.LiveSnapshot(terrain, this.logicalUiSize,
                 this.terrainPixels, this.panLeft + inset, this.panTop + inset, selfAngle, this.frameAngle,
                 this.coordsText, this.compassText, this.clockText, this.biomeText, this.localTimeText,
-                java.util.List.of(), this.text, null, null);
+                List.of(), this.text, null, null);
     }
 
     /** Current terrain pan {left, top} in HUD map units: where buffer position 0,0 sits on the map. World thread. */
@@ -360,6 +384,10 @@ public final class DynamicMinimapHud extends CustomUIHud {
         if (arrows != null) for (byte[] png : arrows) rememberHash(png);
     }
 
+    /**
+     * Sends the images the HUD needs before it can be shown: a blank image, the frame and panel, the
+     * locator arrow and every clip mask. World thread, once per HUD.
+     */
     public void deliverStaticAssets() {
         byte[] blank = DynamicMinimapRenderer.renderBlank();
         if (blank != null) {
@@ -409,7 +437,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
     }
 
     /** Hide-the-map command, built once (immutable after creation, shared by every send). */
-    private static volatile com.hypixel.hytale.protocol.packets.interface_.CustomUICommand[] hideCommands;
+    private static volatile CustomUICommand[] hideCommands;
 
     /**
      * Hides the whole minimap on the client with one small packet (~60 bytes). Used when the
@@ -422,10 +450,11 @@ public final class DynamicMinimapHud extends CustomUIHud {
         var commands = hideCommands;
         if (commands == null) hideCommands = commands = new UICommandBuilder().set("#WayfinderMmRoot.Visible", false).getCommands();
         var handler = playerRef.getPacketHandler();
-        if (handler != null) handler.writeNoCache(new com.hypixel.hytale.protocol.packets.interface_.CustomHud(
+        if (handler != null) handler.writeNoCache(new CustomHud(
                 KEY, 0, false, commands)); // zOrder 0: DapperMap never changes it.
     }
 
+    /** Puts the HUD on the player's screen, replacing DapperMap's previous one. */
     public void show() {
         UICommandBuilder builder = new UICommandBuilder();
         builder.appendInline((String)null, this.buildMarkup());
@@ -465,24 +494,26 @@ public final class DynamicMinimapHud extends CustomUIHud {
                         this.displaySize(size), this.displaySize(size)));
             }
             // Terrain and markers share one pan group: one Anchor update moves both.
-            if (panChanged) this.setFullAnchor(builder, left, top);
+            if (panChanged) this.setPanAnchor(builder, left, top);
             if (!this.terrainShown) builder.set("#WayfinderMmRoot #WayfinderMmClip #WayfinderMmTerrain.Visible", true);
             this.terrainShown = true;
             this.update(false, builder);
         }
     }
 
+    /** Slides terrain and markers together so the player stays centred between terrain redraws. */
     public void pan(int left, int top) {
         if (this.built && this.terrainShown && (left != this.panLeft || top != this.panTop)) {
             this.panLeft = left;
             this.panTop = top;
             UICommandBuilder builder = new AnchorCommandBuilder();
             // Terrain and markers share one pan group: one Anchor update moves both.
-            this.setFullAnchor(builder, left, top);
+            this.setPanAnchor(builder, left, top);
             this.update(false, builder);
         }
     }
 
+    /** Shows another locator arrow image (each heading has its own). */
     public void setSelf(String assetPath) {
         if (this.built && assetPath != null && !assetPath.equals(this.selfPath)) {
             this.selfPath = assetPath;
@@ -514,6 +545,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
         return true;
     }
 
+    /** Turns the compass ring (player-up maps). */
     public void setFrameAngle(double angle) {
         if (this.built && Double.compare(angle, this.frameAngle) != 0) {
             this.frameAngle = angle;
@@ -599,7 +631,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
         if (slots != null) {
             for (Slot slot : slots) {
                 if (slot == null || slot.path == null) continue;
-                if (slot.fixed) { if (edgeCount < edge.length) edge[edgeCount++] = slot; }
+                if (slot.edgeTracked) { if (edgeCount < edge.length) edge[edgeCount++] = slot; }
                 // Other players use the topmost layer while it has room.
                 else if (slot.player && playerCount < players.length) players[playerCount++] = slot;
                     // Hostile/attacking creatures (and any overflow players) use the threat layer.
@@ -613,10 +645,10 @@ public final class DynamicMinimapHud extends CustomUIHud {
         changed |= this.applyArranged(builder, this.playerLayer, players, playerCount);
         changed |= this.applyLayer(builder, this.edgeLayer, edge, edgeCount);
         if (changed) this.update(false, builder);
-        java.util.Arrays.fill(map, null);
-        java.util.Arrays.fill(threat, null);
-        java.util.Arrays.fill(players, null);
-        java.util.Arrays.fill(edge, null);
+        Arrays.fill(map, null);
+        Arrays.fill(threat, null);
+        Arrays.fill(players, null);
+        Arrays.fill(edge, null);
     }
 
     /** Arranges an in-map layer's markers onto its existing elements, then emits the changes. */
@@ -626,7 +658,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
         int capacity = layer.path.length;
         for (int i = 0; i < capacity; i++) if (arranged[i] != null) arrangedCount = i + 1;
         boolean changed = this.applyLayer(builder, layer, arranged, arrangedCount);
-        java.util.Arrays.fill(arranged, null);
+        Arrays.fill(arranged, null);
         return changed;
     }
 
@@ -648,8 +680,8 @@ public final class DynamicMinimapHud extends CustomUIHud {
      */
     private static Slot[] arrangeMapSlots(MarkerLayer layer, Slot[] slots, int count,
                                           Slot[] placed, boolean[] taken, int[] hashes) {
-        java.util.Arrays.fill(placed, null);
-        java.util.Arrays.fill(taken, 0, count, false);
+        Arrays.fill(placed, null);
+        Arrays.fill(taken, 0, count, false);
         // String caches its hash, so this is one field read per slot.
         for (int j = 0; j < count; j++) hashes[j] = slots[j].path.hashCode();
         for (int i = 0; i < layer.active; i++) {
@@ -700,7 +732,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
             // Dead-band: an in-map icon that moved by only 1 logical px keeps its last sent
             // position. Error stays within 1 px while moving creatures stop generating an
             // Anchor update on almost every scan. Edge icons have their own EdgeTracker.
-            if (!layer.fixed && visible && layer.visible[i]
+            if (!layer.edgeTracked && visible && layer.visible[i]
                     && size == layer.size[i] && Objects.equals(path, layer.path[i])
                     && Math.abs(left - layer.left[i]) <= MARKER_DEADBAND
                     && Math.abs(top - layer.top[i]) <= MARKER_DEADBAND) continue;
@@ -729,14 +761,15 @@ public final class DynamicMinimapHud extends CustomUIHud {
         boolean imageChanged = !Objects.equals(oldPath, path);
         boolean visibilityChanged = oldVisible != visible;
         boolean anchorChanged = visible && (!oldVisible || oldLeft != left || oldTop != top || oldSize != size);
-        if (anchorChanged) setAnchor(builder, layer.anchorSel[slot],
+        if (anchorChanged) setAnchor(builder, layer.anchorSelectors[slot],
                 settings.displayCoordinate(left), settings.displayCoordinate(top),
                 settings.displaySize(size), settings.displaySize(size));
-        if (imageChanged) builder.set(layer.assetSel[slot], visible ? path : blankPath);
-        if (visibilityChanged) builder.set(layer.visibleSel[slot], visible);
+        if (imageChanged) builder.set(layer.assetSelectors[slot], visible ? path : blankPath);
+        if (visibilityChanged) builder.set(layer.visibleSelectors[slot], visible);
         return anchorChanged || imageChanged || visibilityChanged;
     }
 
+    /** Applies new colours: redraws the frame, rebuilds the labels and re-sends the markers. */
     public void setColours(DynamicMinimapColours colours) {
         this.settings.colours = colours;
         if (this.built) {
@@ -765,11 +798,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
         }
     }
 
-    /**
-     * Updates which optional information components are present in the readout.
-     * The readout subtree is rebuilt only when visibility actually changes, so
-     * disabled rows disappear and the remaining rows reclaim their space.
-     */
+    /** Shows or hides the whole Info Panel. */
     public void setInfoPanelEnabled(boolean enabled) {
         if (this.settings.infoPanelEnabled == enabled) return;
         this.settings.infoPanelEnabled = enabled;
@@ -779,6 +808,11 @@ public final class DynamicMinimapHud extends CustomUIHud {
         }
     }
 
+    /**
+     * Updates which optional information components are present in the readout. The readout subtree
+     * is rebuilt only when visibility actually changes, so disabled rows disappear and the remaining
+     * rows reclaim their space.
+     */
     public void setInfoVisibility(boolean showCoordinates, boolean showCompass, boolean showClock, boolean showBiome,
                                   boolean showLocalTime) {
         if (this.settings.showCoordinates == showCoordinates
@@ -824,6 +858,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
         if (this.built) this.rebuildPositionLayout();
     }
 
+    /** Aligns the Info Panel text left, centre or right. */
     public void setInfoTextAlignment(int alignment) {
         int normalized = DapperMapUtil.clamp(alignment, DynamicMinimapSetting.INFO_ALIGN_LEFT, DynamicMinimapSetting.INFO_ALIGN_RIGHT);
 
@@ -867,8 +902,8 @@ public final class DynamicMinimapHud extends CustomUIHud {
      * markup, so one layout rebuild sends them; nothing else is redrawn. World thread.
      */
     public void setText(DynamicMinimapRenderer.HudText text) {
-        if (text == null || (java.util.Arrays.equals(text.headings(), this.text.headings())
-                && java.util.Arrays.equals(text.cardinals(), this.text.cardinals()))) return;
+        if (text == null || (Arrays.equals(text.headings(), this.text.headings())
+                && Arrays.equals(text.cardinals(), this.text.cardinals()))) return;
         this.text = text;
         this.rebuildPositionLayout();
     }
@@ -881,6 +916,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
         this.overlayDirty = false;
     }
 
+    /** Takes the HUD off the player's screen and forgets what it showed. */
     public void removeFromClient() {
         if (this.built) {
             UICommandBuilder builder = new UICommandBuilder();
@@ -984,6 +1020,10 @@ public final class DynamicMinimapHud extends CustomUIHud {
         }
     }
 
+    /**
+     * The complete HUD in Hytale's CustomUI text format, sent once by {@link #show}. One invalid
+     * property stops the client loading it: only use property values that already work elsewhere.
+     */
     private String buildMarkup() {
         StringBuilder out = new StringBuilder(6200);
         out.append("Group #WayfinderMmRoot { ")
@@ -1081,6 +1121,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
      */
     private int shownReadouts;
 
+    /** Adds the Info Panel's title, headings and values as native game labels. */
     private void appendReadoutLabels(StringBuilder out) {
         this.shownReadouts = 0;
         String[] values = {this.coordsText, this.compassText, this.clockText, this.biomeText, this.localTimeText};
@@ -1345,26 +1386,26 @@ public final class DynamicMinimapHud extends CustomUIHud {
                 if (this.overlayPendingSinceMs == 0L) this.overlayPendingSinceMs = now;
                 this.queueOverlayPrepare(key); // A busy pool is simply retried next tick.
             } else this.overlayPendingSinceMs = 0L;
-            return inline; // An inline failure is not retried (as before); a miss is.
+            return inline; // An inline failure is not retried; a miss is.
         }
         this.overlayPendingSinceMs = 0L;
         var readout = DynamicAssetPublisher.prepareShared(this.overlayPath, overlay.readout());
         var frame = DynamicAssetPublisher.prepareShared(this.framePath, overlay.frame());
         var bezel = DynamicAssetPublisher.prepareShared(this.bezelPath, overlay.bezel());
         String readoutPath = publishPart(this.overlayPublications, readout);
-        String framePath = publishPart(this.framePublications, frame);
+        String publishedFrame = publishPart(this.framePublications, frame);
         // The same bezel content is never re-sent (publishPart matches it by hash).
-        String bezelPath = publishPart(this.bezelPublications, bezel);
+        String publishedBezel = publishPart(this.bezelPublications, bezel);
         if (readoutPath != null) this.displayedOverlayPath = this.overlayPath = readoutPath;
-        if (framePath != null) {
-            this.displayedFramePath = this.framePath = framePath;
+        if (publishedFrame != null) {
+            this.displayedFramePath = this.framePath = publishedFrame;
             // Labels follow this frame: placed by the layout rebuild that normally follows, or
             // moved here when none is due (the sets are flushed before any later rebuild).
             UICommandBuilder labels = new AnchorCommandBuilder();
             if (this.cardinalFrameShown(this.layoutRebuildPending ? null : labels, this.frameAngle))
                 this.update(false, labels);
         }
-        if (bezelPath != null) this.displayedBezelPath = this.bezelPath = bezelPath;
+        if (publishedBezel != null) this.displayedBezelPath = this.bezelPath = publishedBezel;
         return true;
     }
 
@@ -1390,6 +1431,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
         })) this.overlayPrepareQueued = false; // Render pool busy: retried on a later tick.
     }
 
+    /** Sends one overlay image if the client doesn't have it yet; returns its path, or null. */
     private String publishPart(DynamicAssetPublisher.ImagePublicationCache publications,
                                DynamicAssetPublisher.PreparedAsset prepared) {
         if (prepared == null) return null;
@@ -1475,6 +1517,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
         return true;
     }
 
+    /** False when the HUD is gone or off; the overlay is then marked to be redrawn later. */
     private boolean overlayWorkAllowed() {
         if (this.built && this.renderingAllowed.getAsBoolean()) return true;
         this.overlayDirty = this.built;
@@ -1482,6 +1525,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
         return false;
     }
 
+    /** The file name of the clip mask for a shape and resolution. */
     private String maskFileFor(DynamicMinimapSetting maskSettings) {
         String shape = maskSettings.isCircle() ? "circle" : "square";
         return "DapperMap-" + this.slug + "-" + shape
@@ -1529,6 +1573,10 @@ public final class DynamicMinimapHud extends CustomUIHud {
         }
     }
 
+    /**
+     * Replaces the part of the HUD that depends on position, size and labels, keeping the terrain
+     * and marker images already shown.
+     */
     private void rebuildPositionLayoutNow() {
         if (!this.built) {
             return;
@@ -1536,7 +1584,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
 
         // The rebuilt markup shows the last delivered overlay; if a newer one is pending,
         // make sure it is (re)rendered and swapped in afterwards.
-        if (this.overlayRenderQueued || !java.util.Objects.equals(this.overlayPath, this.displayedOverlayPath)) {
+        if (this.overlayRenderQueued || !Objects.equals(this.overlayPath, this.displayedOverlayPath)) {
             this.overlayDirty = true;
         }
         UICommandBuilder builder = new UICommandBuilder();
@@ -1570,7 +1618,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
     private static final String PAN_ANCHOR = "#WayfinderMmRoot #WayfinderMmClip #WayfinderMmPan.Anchor";
 
     /** Sets the pan group's Anchor (terrain and markers move together). */
-    private void setFullAnchor(UICommandBuilder builder, int logicalLeft, int logicalTop) {
+    private void setPanAnchor(UICommandBuilder builder, int logicalLeft, int logicalTop) {
         int size = this.displaySize(this.bufferPixels);
         setAnchor(builder, PAN_ANCHOR, this.displayCoordinate(logicalLeft), this.displayCoordinate(logicalTop), size, size);
     }
@@ -1592,20 +1640,21 @@ public final class DynamicMinimapHud extends CustomUIHud {
      */
     static final class AnchorCommandBuilder extends UICommandBuilder {
         static final boolean ENABLED = selfCheck();
-        private java.util.ArrayList<com.hypixel.hytale.protocol.packets.interface_.CustomUICommand> anchors;
+        private ArrayList<CustomUICommand> anchors;
         private final StringBuilder json = new StringBuilder(64);
 
+        /** Queues one element's new position and size. */
         void setAnchor(String selector, int left, int top, int width, int height) {
-            if (this.anchors == null) this.anchors = new java.util.ArrayList<>(8);
-            this.anchors.add(new com.hypixel.hytale.protocol.packets.interface_.CustomUICommand(
-                    com.hypixel.hytale.protocol.packets.interface_.CustomUICommandType.Set,
+            if (this.anchors == null) this.anchors = new ArrayList<>(8);
+            this.anchors.add(new CustomUICommand(
+                    CustomUICommandType.Set,
                     selector, anchorJson(this.json, left, top, width, height), null));
         }
 
-        @Override public com.hypixel.hytale.protocol.packets.interface_.CustomUICommand[] getCommands() {
+        @Override public CustomUICommand[] getCommands() {
             var own = super.getCommands();
             if (this.anchors == null || this.anchors.isEmpty()) return own;
-            var all = java.util.Arrays.copyOf(own, own.length + this.anchors.size());
+            var all = Arrays.copyOf(own, own.length + this.anchors.size());
             for (int i = 0; i < this.anchors.size(); i++) all[own.length + i] = this.anchors.get(i);
             return all;
         }
@@ -1630,6 +1679,7 @@ public final class DynamicMinimapHud extends CustomUIHud {
         }
     }
 
+    /** A position and size in HUD units. */
     private static Anchor anchor(int left, int top, int width, int height) {
         Anchor anchor = new Anchor();
         anchor.setLeft(Value.of(left));
@@ -1644,18 +1694,18 @@ public final class DynamicMinimapHud extends CustomUIHud {
         public final int left;
         public final int top;
         public final int size;
-        public final boolean fixed;
+        public final boolean edgeTracked;
         /** Hostile or attacking creature: placed in the threat marker layer. */
         public final boolean threat;
         /** Another player: placed in the player layer, above every creature. */
         public final boolean player;
 
-        public Slot(String path, int left, int top, int size, boolean fixed, boolean threat, boolean player) {
+        public Slot(String path, int left, int top, int size, boolean edgeTracked, boolean threat, boolean player) {
             this.path = path;
             this.left = left;
             this.top = top;
             this.size = size;
-            this.fixed = fixed;
+            this.edgeTracked = edgeTracked;
             this.threat = threat;
             this.player = player;
         }

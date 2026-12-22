@@ -6,12 +6,23 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.hypixel.hytale.component.ComponentAccessor;
 import com.hypixel.hytale.component.Ref;
+import com.hypixel.hytale.protocol.Cosmetic;
+import com.hypixel.hytale.protocol.ItemArmorSlot;
+import com.hypixel.hytale.server.core.asset.type.item.config.Item;
 import com.hypixel.hytale.server.core.asset.type.model.config.Model;
 import com.hypixel.hytale.server.core.asset.type.model.config.ModelAsset;
 import com.hypixel.hytale.server.core.asset.type.model.config.ModelAttachment;
+import com.hypixel.hytale.server.core.cosmetics.CosmeticRegistry;
+import com.hypixel.hytale.server.core.cosmetics.CosmeticsModule;
+import com.hypixel.hytale.server.core.cosmetics.PlayerSkinPart;
+import com.hypixel.hytale.server.core.inventory.InventoryComponent;
 import com.hypixel.hytale.server.core.modules.entity.component.ModelComponent;
+import com.hypixel.hytale.server.core.modules.entity.player.PlayerSettings;
+import com.hypixel.hytale.server.core.modules.entity.player.PlayerSkinComponent;
 import com.hypixel.hytale.server.core.universe.world.storage.EntityStore;
 import com.hypixel.hytale.server.npc.components.NPCComponent;
+import dev.scyphoz.dappermap.util.DapperMapUtil;
+
 import java.awt.BasicStroke;
 import java.awt.Color;
 import java.awt.Font;
@@ -19,14 +30,27 @@ import java.awt.FontMetrics;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import dev.scyphoz.dappermap.util.DapperMapUtil;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
+
 import static dev.scyphoz.dappermap.util.DapperMapUtil.jsonBool;
 import static dev.scyphoz.dappermap.util.DapperMapUtil.jsonNumber;
 import static dev.scyphoz.dappermap.util.DapperMapUtil.jsonObject;
@@ -88,16 +112,17 @@ public final class DynamicCreatureIcons {
         int r = (rgb >>> 16) & 0xFF, g = (rgb >>> 8) & 0xFF, b = rgb & 0xFF;
         return ((r + (255 - r) * 3 / 5) << 16) | ((g + (255 - g) * 3 / 5) << 8) | (b + (255 - b) * 3 / 5);
     }
-    private static final java.util.regex.Pattern ICON_NAME = java.util.regex.Pattern.compile("[A-Za-z0-9_\\-]{1,96}");
+    private static final Pattern ICON_NAME = Pattern.compile("[A-Za-z0-9_\\-]{1,96}");
 
-    /** What a creature looks like; its hash is the icon key. */
+    /** An extra part worn over the base model (hair, armour, saddle...). */
     record Attachment(String model, String texture) { }
+    /** What a creature looks like; its hash is the icon key. */
     record Source(String role, String modelId, String model, String texture, List<Attachment> attachments) { }
 
     /** Icon key -> source description, filled on the world thread, read on the render pool. */
     private static final ConcurrentHashMap<String, Source> SOURCES = new ConcurrentHashMap<>();
     /** Bumped whenever SOURCES is cleared; per-viewer key caches then register their creatures again. */
-    private static final java.util.concurrent.atomic.AtomicInteger sourcesGeneration = new java.util.concurrent.atomic.AtomicInteger();
+    private static final AtomicInteger sourcesGeneration = new AtomicInteger();
     /** A creature's uncoloured icon: 2x canvas PNG, and whether it is a face "sticker" or an initials disc. */
     private record Base(byte[] png, boolean sticker) { }
     /** Icon key -> uncoloured base (shared by all players). Bounded: ~10-15 KB each. */
@@ -118,6 +143,7 @@ public final class DynamicCreatureIcons {
         private record Entry(Model model, String key, int generation) { }
         private final DapperMapUtil.ScanCache<Ref<EntityStore>, Entry> entries = new DapperMapUtil.ScanCache<>();
 
+        /** The creature's icon key, reused from the last scan while its model is unchanged. */
         String key(Ref<EntityStore> ref, NPCComponent npc, ComponentAccessor<EntityStore> accessor) {
             Model model = null;
             try {
@@ -160,6 +186,7 @@ public final class DynamicCreatureIcons {
      * {@code fallbackRgb} is -1 when there is no base colour.
      */
     record TextureRef(String path, String gradient, int fallbackRgb) {
+        /** Reads "path", or "path|gradient path|RRGGBB" for a tinted player skin part. */
         static TextureRef parse(String reference) {
             if (reference == null) return null;
             int bar = reference.indexOf('|');
@@ -203,7 +230,7 @@ public final class DynamicCreatureIcons {
             com.hypixel.hytale.protocol.PlayerSkin skin = null;
             try {
                 var component = accessor.getComponent(ref,
-                        com.hypixel.hytale.server.core.modules.entity.player.PlayerSkinComponent.getComponentType());
+                        PlayerSkinComponent.getComponentType());
                 skin = component == null ? null : component.getPlayerSkin();
             } catch (RuntimeException | LinkageError ignored) { }
             Entry entry = this.entries.previous(ref);
@@ -222,7 +249,7 @@ public final class DynamicCreatureIcons {
                 }
             }
             if (entry == null || entry.skin() != skin || entry.withHelmet() != withHelmet
-                    || !java.util.Objects.equals(entry.helmet(), helmet) || entry.generation() != generation)
+                    || !Objects.equals(entry.helmet(), helmet) || entry.generation() != generation)
                 entry = new Entry(skin, helmet, withHelmet, helmetAt, registerPlayer(username, skin, helmet), generation);
             else if (entry.helmetAt() != helmetAt)
                 entry = new Entry(skin, helmet, withHelmet, helmetAt, entry.key(), generation); // Same key, fresh read time.
@@ -245,7 +272,7 @@ public final class DynamicCreatureIcons {
     public static String[] previewPlayerKeys(Ref<EntityStore> ref, ComponentAccessor<EntityStore> accessor, String username) {
         try {
             var component = accessor.getComponent(ref,
-                    com.hypixel.hytale.server.core.modules.entity.player.PlayerSkinComponent.getComponentType());
+                    PlayerSkinComponent.getComponentType());
             com.hypixel.hytale.protocol.PlayerSkin skin = component == null ? null : component.getPlayerSkin();
             if (skin == null) return null;
             String bare = registerPlayer(username, skin, null);
@@ -263,7 +290,7 @@ public final class DynamicCreatureIcons {
     private static String wornHelmet(Ref<EntityStore> ref, ComponentAccessor<EntityStore> accessor) {
         try {
             var armour = accessor.getComponent(ref,
-                    com.hypixel.hytale.server.core.inventory.InventoryComponent.Armor.getComponentType());
+                    InventoryComponent.Armor.getComponentType());
             var container = armour == null ? null : armour.getInventory();
             if (container == null) return null;
             String helmet = null;
@@ -272,11 +299,11 @@ public final class DynamicCreatureIcons {
                 if (stack == null || stack.isEmpty()) continue;
                 var item = stack.getItem();
                 var armor = item == null ? null : item.getArmor();
-                if (armor != null && armor.getArmorSlot() == com.hypixel.hytale.protocol.ItemArmorSlot.Head) helmet = stack.getItemId();
+                if (armor != null && armor.getArmorSlot() == ItemArmorSlot.Head) helmet = stack.getItemId();
             }
             if (helmet == null) return null;
             var settings = accessor.getComponent(ref,
-                    com.hypixel.hytale.server.core.modules.entity.player.PlayerSettings.getComponentType());
+                    PlayerSettings.getComponentType());
             if (settings != null && settings.hideHelmet()) {
                 var world = accessor.getExternalData().getWorld();
                 if (world == null || world.getGameplayConfig().getPlayerConfig().getArmorVisibilityOption().canHideHelmet()) return null;
@@ -289,14 +316,14 @@ public final class DynamicCreatureIcons {
 
     /** Skin fields drawn for a head icon, in drawing order, with the cosmetic a helmet can hide. */
     private enum HeadPart {
-        FACE(null), EYES(null), EYEBROWS(null), MOUTH(null), EARS(com.hypixel.hytale.protocol.Cosmetic.Ear),
-        SKIN_FEATURE(null), FACIAL_HAIR(com.hypixel.hytale.protocol.Cosmetic.FacialHair),
-        HAIRCUT(com.hypixel.hytale.protocol.Cosmetic.Haircut), OVERTOP(com.hypixel.hytale.protocol.Cosmetic.Overtop),
-        CAPE(com.hypixel.hytale.protocol.Cosmetic.Cape), EAR_ACCESSORY(com.hypixel.hytale.protocol.Cosmetic.EarAccessory),
-        FACE_ACCESSORY(com.hypixel.hytale.protocol.Cosmetic.FaceAccessory),
-        HEAD_ACCESSORY(com.hypixel.hytale.protocol.Cosmetic.HeadAccessory);
-        final com.hypixel.hytale.protocol.Cosmetic hiddenAs;
-        HeadPart(com.hypixel.hytale.protocol.Cosmetic hiddenAs) { this.hiddenAs = hiddenAs; }
+        FACE(null), EYES(null), EYEBROWS(null), MOUTH(null), EARS(Cosmetic.Ear),
+        SKIN_FEATURE(null), FACIAL_HAIR(Cosmetic.FacialHair),
+        HAIRCUT(Cosmetic.Haircut), OVERTOP(Cosmetic.Overtop),
+        CAPE(Cosmetic.Cape), EAR_ACCESSORY(Cosmetic.EarAccessory),
+        FACE_ACCESSORY(Cosmetic.FaceAccessory),
+        HEAD_ACCESSORY(Cosmetic.HeadAccessory);
+        final Cosmetic hiddenAs;
+        HeadPart(Cosmetic hiddenAs) { this.hiddenAs = hiddenAs; }
     }
 
     /**
@@ -310,14 +337,14 @@ public final class DynamicCreatureIcons {
     }
 
     /** A worn helmet: its model and texture, and the skin cosmetics it covers. */
-    record Helmet(Attachment model, java.util.Set<com.hypixel.hytale.protocol.Cosmetic> hides) { }
+    record Helmet(Attachment model, Set<Cosmetic> hides) { }
 
     /** Helmet item's model and covered cosmetics, or null (unknown item, or no model). */
     private static Helmet helmetAttachment(String itemId) {
         try {
-            var item = com.hypixel.hytale.server.core.asset.type.item.config.Item.getAssetMap().getAsset(itemId);
+            var item = Item.getAssetMap().getAsset(itemId);
             if (item == null || item.getModel() == null) return null;
-            java.util.Set<com.hypixel.hytale.protocol.Cosmetic> hidden = java.util.EnumSet.noneOf(com.hypixel.hytale.protocol.Cosmetic.class);
+            Set<Cosmetic> hidden = EnumSet.noneOf(Cosmetic.class);
             var armour = item.getArmor() == null ? null : item.getArmor().toPacket();
             if (armour != null && armour.cosmeticsToHide != null)
                 for (var cosmetic : armour.cosmeticsToHide) if (cosmetic != null) hidden.add(cosmetic);
@@ -328,10 +355,10 @@ public final class DynamicCreatureIcons {
     }
 
     /** Player head source from the cosmetics registry (null registry: initials). */
-    static String registerPlayer(com.hypixel.hytale.server.core.cosmetics.CosmeticRegistry registry, String username,
+    static String registerPlayer(CosmeticRegistry registry, String username,
                                  com.hypixel.hytale.protocol.PlayerSkin skin, Helmet helmet) {
         String name = username == null || username.isBlank() ? "?" : username;
-        String model = com.hypixel.hytale.server.core.cosmetics.CosmeticRegistry.MODEL, texture = null;
+        String model = CosmeticRegistry.MODEL, texture = null;
         List<Attachment> attachments = new ArrayList<>();
         try {
             if (skin != null && registry != null) {
@@ -348,7 +375,7 @@ public final class DynamicCreatureIcons {
                     }
                 }
                 // What the helmet covers (e.g. haircut, ears) is left out; its model goes on last.
-                java.util.Set<com.hypixel.hytale.protocol.Cosmetic> hidden = helmet == null ? java.util.Set.of() : helmet.hides();
+                Set<Cosmetic> hidden = helmet == null ? Set.of() : helmet.hides();
                 for (HeadPart part : HeadPart.values()) {
                     if (part.hiddenAs != null && hidden.contains(part.hiddenAs)) continue;
                     String id = switch (part) {
@@ -405,8 +432,8 @@ public final class DynamicCreatureIcons {
      * parts pick a texture by id (from the variant when the part has variants). Parts given as
      * a plain id (face, ears, mouth) take the skin-tone gradient. Null when nothing resolves.
      */
-    private static Attachment resolvePart(com.hypixel.hytale.server.core.cosmetics.CosmeticRegistry registry,
-                                          com.hypixel.hytale.server.core.cosmetics.PlayerSkinPart part,
+    private static Attachment resolvePart(CosmeticRegistry registry,
+                                          PlayerSkinPart part,
                                           com.hypixel.hytale.server.core.cosmetics.PlayerSkin.PlayerSkinPartId id,
                                           String skinTone) {
         var variant = id.variantId != null && part.getVariants() != null ? part.getVariants().get(id.variantId) : null;
@@ -449,7 +476,7 @@ public final class DynamicCreatureIcons {
             modelPath = model.getModel();
             // Player-model NPCs (Outlanders, Santa, pirate skeletons, ...) use greyscale skin, hair
             // and cloth textures tinted by a gradient, like player skins; untinted they drew grey.
-            com.hypixel.hytale.server.core.cosmetics.CosmeticRegistry registry = null;
+            CosmeticRegistry registry = null;
             if (model.getGradientSet() != null || hasGradientPart(model.getAttachments())) registry = cosmeticRegistry();
             texture = gradientTexture(registry, model.getTexture(), model.getGradientSet(), model.getGradientId());
             ModelAttachment[] worn = model.getAttachments();
@@ -467,9 +494,9 @@ public final class DynamicCreatureIcons {
     }
 
     /** The cosmetics registry (gradient sets), or null when unavailable. */
-    private static com.hypixel.hytale.server.core.cosmetics.CosmeticRegistry cosmeticRegistry() {
+    private static CosmeticRegistry cosmeticRegistry() {
         try {
-            var module = com.hypixel.hytale.server.core.cosmetics.CosmeticsModule.get();
+            var module = CosmeticsModule.get();
             return module == null ? null : module.getRegistry();
         } catch (RuntimeException | LinkageError unavailable) {
             return null;
@@ -481,7 +508,7 @@ public final class DynamicCreatureIcons {
      * a gradient set (Skin, Hair, Colored_Cotton, ...) takes the named gradient (the set's first
      * when the id is missing), as player skin parts do. Untinted textures are returned as they are.
      */
-    static String gradientTexture(com.hypixel.hytale.server.core.cosmetics.CosmeticRegistry registry,
+    static String gradientTexture(CosmeticRegistry registry,
                                   String texture, String gradientSet, String gradientId) {
         if (texture == null || gradientSet == null || registry == null) return texture;
         try {
@@ -497,7 +524,7 @@ public final class DynamicCreatureIcons {
      * {@code gradientId}, else {@code fallbackId}, else the set's first. Null when the set has
      * no gradients. Shared by skin parts and model attachments.
      */
-    private static String tintedTexture(com.hypixel.hytale.server.core.cosmetics.CosmeticRegistry registry,
+    private static String tintedTexture(CosmeticRegistry registry,
                                         String texture, String gradientSet, String gradientId, String fallbackId) {
         var set = registry.getGradientSets().get(gradientSet);
         var gradients = set == null ? null : set.getGradients();
@@ -532,12 +559,12 @@ public final class DynamicCreatureIcons {
      * icon on first use and each colour variant only when that colour is needed. Render pool only.
      */
     public static DynamicAssetPublisher.PreparedAsset prepareAsset(String key, String playerSlug, int rgb) {
-        return prepareAsset(key, playerSlug, rgb, PLAYER_ICON_PREFIX);
+        return prepareAsset(key, playerSlug, rgb, CREATURE_ICON_PREFIX);
     }
 
     /** Player head icon for a viewer: same shared build and colour variants, under the player- prefix. */
     public static DynamicAssetPublisher.PreparedAsset preparePlayerAsset(String key, String playerSlug, int rgb) {
-        return prepareAsset(key, playerSlug, rgb, OTHER_PLAYER_ICON_PREFIX);
+        return prepareAsset(key, playerSlug, rgb, PLAYER_ICON_PREFIX);
     }
 
     /** {@code pathPrefix}: per-viewer path prefix (creature- or player-); the shared caches don't depend on it. */
@@ -583,9 +610,9 @@ public final class DynamicCreatureIcons {
     }
 
     /** Path prefix of every per-player creature icon ("...creature-<player>-<key>-<RRGGBB>.png"). */
-    private static final String PLAYER_ICON_PREFIX = "UI/DapperMap/creature-";
+    private static final String CREATURE_ICON_PREFIX = "UI/DapperMap/creature-";
     /** Path prefix of other players' head icons ("...player-<viewer>-<key>-<RRGGBB>.png"), apart from creature- icons. */
-    private static final String OTHER_PLAYER_ICON_PREFIX = "UI/DapperMap/player-";
+    private static final String PLAYER_ICON_PREFIX = "UI/DapperMap/player-";
 
     /**
      * PNG of a creature type's icon edged in {@code rgb}, for the settings preview's colour
@@ -606,20 +633,21 @@ public final class DynamicCreatureIcons {
      * v2: names are "v2-<icon key>-<asset content hash>.png" (v1 files are pruned).
      * v3: depth-buffered model drawing (older icons are redrawn once, then pruned).
      * v4: shape offsets also move a node's children (as the game places them).
+     * v5: mirrored and turned textures are read the way the game reads them.
      */
     private static final String CACHE_VERSION = "v5";
     /** Largest file accepted from the cache (a base icon is ~10-15 KB). */
     private static final int CACHE_FILE_LIMIT = 512 * 1024;
     private static final byte[] PNG_SIGNATURE = {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
     /** Cache folder, or null when the disk cache is off. */
-    private static volatile java.nio.file.Path cacheDir;
+    private static volatile Path cacheDir;
     private static volatile long cacheMaxBytes;
     /** Bytes currently in the cache folder; -1 until it is first scanned. */
-    private static final java.util.concurrent.atomic.AtomicLong CACHE_BYTES = new java.util.concurrent.atomic.AtomicLong(-1);
-    private static final java.util.concurrent.atomic.AtomicInteger CACHE_HITS = new java.util.concurrent.atomic.AtomicInteger();
+    private static final AtomicLong CACHE_BYTES = new AtomicLong(-1);
+    private static final AtomicInteger CACHE_HITS = new AtomicInteger();
 
     /** Called once from plugin setup. Face icons are saved under {@code dir}, up to {@code maxBytes}. */
-    public static void configureDiskCache(java.nio.file.Path dir, boolean enabled, long maxBytes) {
+    public static void configureDiskCache(Path dir, boolean enabled, long maxBytes) {
         cacheDir = enabled ? dir : null;
         cacheMaxBytes = Math.max(1024L * 1024L, maxBytes);
         CACHE_BYTES.set(-1);
@@ -654,7 +682,7 @@ public final class DynamicCreatureIcons {
 
     /**
      * Folds a texture reference into the content hash. A plain path (every creature texture)
-     * hashes exactly as before, so creature disk-cache names are unchanged; a tinted player
+     * hashes on its own, which keeps the names of icons already saved on disk; a tinted player
      * texture also folds in its gradient image.
      */
     private static long textureHash(long hash, String reference) {
@@ -669,6 +697,7 @@ public final class DynamicCreatureIcons {
         return (hash ^ '|') * 0x100000001b3L; // Separator: "ab"+"c" never equals "a"+"bc".
     }
 
+    /** True for up to 16 lower-case hex digits, the only text accepted into cache file names. */
     private static boolean plainHex(String text) {
         if (text == null || text.isEmpty() || text.length() > 16) return false;
         for (int i = 0; i < text.length(); i++) {
@@ -679,8 +708,8 @@ public final class DynamicCreatureIcons {
     }
 
     /** File for an icon key and content hash; null when the cache is off or either isn't plain hex. */
-    private static java.nio.file.Path cacheFile(String key, String content) {
-        java.nio.file.Path dir = cacheDir;
+    private static Path cacheFile(String key, String content) {
+        Path dir = cacheDir;
         // Never build paths from other text.
         if (dir == null || !plainHex(key) || !plainHex(content)) return null;
         return dir.resolve(CACHE_VERSION + "-" + key + "-" + content + ".png");
@@ -688,18 +717,18 @@ public final class DynamicCreatureIcons {
 
     /** Saved face icon for this creature type and asset content, or null. Render pool only. */
     private static Base loadCachedBase(String key, String content) {
-        java.nio.file.Path file = cacheFile(key, content);
+        Path file = cacheFile(key, content);
         if (file == null) return null;
         try {
-            if (!java.nio.file.Files.isRegularFile(file) || java.nio.file.Files.size(file) > CACHE_FILE_LIMIT) return null;
-            byte[] png = java.nio.file.Files.readAllBytes(file);
+            if (!Files.isRegularFile(file) || Files.size(file) > CACHE_FILE_LIMIT) return null;
+            byte[] png = Files.readAllBytes(file);
             if (png.length < PNG_SIGNATURE.length
-                    || !java.util.Arrays.equals(png, 0, PNG_SIGNATURE.length, PNG_SIGNATURE, 0, PNG_SIGNATURE.length)) return null;
+                    || !Arrays.equals(png, 0, PNG_SIGNATURE.length, PNG_SIGNATURE, 0, PNG_SIGNATURE.length)) return null;
             // Recently used icons are kept when the cache is pruned (oldest first).
-            java.nio.file.Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis()));
+            Files.setLastModifiedTime(file, FileTime.fromMillis(System.currentTimeMillis()));
             CACHE_HITS.incrementAndGet();
             return new Base(png, true);
-        } catch (java.io.IOException | RuntimeException ignored) {
+        } catch (IOException | RuntimeException ignored) {
             return null;
         }
     }
@@ -709,22 +738,22 @@ public final class DynamicCreatureIcons {
      * failed to load in time, and should get another chance after a restart. Render pool only.
      */
     private static void storeCachedBase(String key, String content, Base base) {
-        java.nio.file.Path file = cacheFile(key, content);
+        Path file = cacheFile(key, content);
         if (file == null || base == null || !base.sticker() || base.png().length > CACHE_FILE_LIMIT) return;
         try {
             // Atomic where the file system supports it, so a reader never sees half a file.
             DapperMapUtil.writeAtomically(file, base.png());
             // Drop this creature's icons drawn from older asset versions (rare: only on a store).
-            try (var older = java.nio.file.Files.newDirectoryStream(file.getParent(), CACHE_VERSION + "-" + key + "-*.png")) {
-                for (java.nio.file.Path stale : older) {
+            try (var older = Files.newDirectoryStream(file.getParent(), CACHE_VERSION + "-" + key + "-*.png")) {
+                for (Path stale : older) {
                     if (stale.equals(file)) continue;
-                    long size = java.nio.file.Files.size(stale);
-                    if (java.nio.file.Files.deleteIfExists(stale) && CACHE_BYTES.get() >= 0) CACHE_BYTES.addAndGet(-size);
+                    long size = Files.size(stale);
+                    if (Files.deleteIfExists(stale) && CACHE_BYTES.get() >= 0) CACHE_BYTES.addAndGet(-size);
                 }
             }
             if (CACHE_BYTES.get() < 0) pruneCache(); // First write this run: measure the folder.
             else if (CACHE_BYTES.addAndGet(base.png().length) > cacheMaxBytes) pruneCache();
-        } catch (java.io.IOException | RuntimeException ignored) {
+        } catch (IOException | RuntimeException ignored) {
             // A read-only or full disk only means icons are rendered again next time.
         }
     }
@@ -734,39 +763,39 @@ public final class DynamicCreatureIcons {
      * least recently used icons until it is under 80% of the size limit.
      */
     private static synchronized void pruneCache() {
-        java.nio.file.Path dir = cacheDir;
+        Path dir = cacheDir;
         if (dir == null) return;
-        record Entry(java.nio.file.Path path, long size, long modified) { }
+        record Entry(Path path, long size, long modified) { }
         List<Entry> entries = new ArrayList<>();
         long total = 0;
-        try (var files = java.nio.file.Files.list(dir)) {
-            for (java.nio.file.Path path : (Iterable<java.nio.file.Path>) files::iterator) {
+        try (var files = Files.list(dir)) {
+            for (Path path : (Iterable<Path>) files::iterator) {
                 String name = path.getFileName().toString();
                 if (!name.endsWith(".png") && !name.endsWith(".tmp")) continue;
-                var attributes = java.nio.file.Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class);
+                var attributes = Files.readAttributes(path, BasicFileAttributes.class);
                 boolean staleTemp = name.endsWith(".tmp")
                         && System.currentTimeMillis() - attributes.lastModifiedTime().toMillis() > 60_000L;
                 if (staleTemp || (!name.endsWith(".tmp") && !name.startsWith(CACHE_VERSION + "-"))) {
-                    java.nio.file.Files.deleteIfExists(path); // Interrupted write or older icon style.
+                    Files.deleteIfExists(path); // Interrupted write or older icon style.
                     continue;
                 }
                 if (name.endsWith(".tmp")) continue; // Another render thread is writing it right now.
                 entries.add(new Entry(path, attributes.size(), attributes.lastModifiedTime().toMillis()));
                 total += attributes.size();
             }
-        } catch (java.io.IOException | RuntimeException ignored) {
+        } catch (IOException | RuntimeException ignored) {
             CACHE_BYTES.compareAndSet(-1, 0); // Don't re-list the folder on every store.
             return;
         }
         if (total > cacheMaxBytes) {
-            entries.sort(java.util.Comparator.comparingLong(Entry::modified)); // Oldest first.
+            entries.sort(Comparator.comparingLong(Entry::modified)); // Oldest first.
             long target = cacheMaxBytes * 8 / 10;
             for (Entry entry : entries) {
                 if (total <= target) break;
                 try {
-                    java.nio.file.Files.deleteIfExists(entry.path());
+                    Files.deleteIfExists(entry.path());
                     total -= entry.size();
-                } catch (java.io.IOException ignored) { }
+                } catch (IOException ignored) { }
             }
         }
         CACHE_BYTES.set(total);
@@ -895,22 +924,22 @@ public final class DynamicCreatureIcons {
      * the threat colour edges the outline only and never fills see-through holes in a face.
      */
     private static boolean[] exterior(BufferedImage canvas) {
-        int w = canvas.getWidth(), h = canvas.getHeight();
-        int[] pixels = canvas.getRGB(0, 0, w, h, null, 0, w);
-        boolean[] outside = new boolean[w * h];
-        int[] queue = new int[w * h];
+        int width = canvas.getWidth(), height = canvas.getHeight();
+        int[] pixels = canvas.getRGB(0, 0, width, height, null, 0, width);
+        boolean[] outside = new boolean[width * height];
+        int[] queue = new int[width * height];
         int head = 0, tail = 0;
-        for (int i = 0; i < w * h; i++) {
-            int x = i % w, y = i / w;
-            if ((x == 0 || y == 0 || x == w - 1 || y == h - 1) && (pixels[i] >>> 24) == 0) { outside[i] = true; queue[tail++] = i; }
+        for (int i = 0; i < width * height; i++) {
+            int x = i % width, y = i / width;
+            if ((x == 0 || y == 0 || x == width - 1 || y == height - 1) && (pixels[i] >>> 24) == 0) { outside[i] = true; queue[tail++] = i; }
         }
         while (head < tail) { // Breadth-first flood fill over fully transparent pixels.
-            int i = queue[head++], x = i % w, y = i / w;
-            // Left, right, up, down (same order as before; no per-pixel array allocation).
+            int i = queue[head++], x = i % width, y = i / width;
+            // Left, right, up, down (no per-pixel array allocation).
             if (x > 0) tail = floodVisit(i - 1, pixels, outside, queue, tail);
-            if (x < w - 1) tail = floodVisit(i + 1, pixels, outside, queue, tail);
-            if (y > 0) tail = floodVisit(i - w, pixels, outside, queue, tail);
-            if (y < h - 1) tail = floodVisit(i + w, pixels, outside, queue, tail);
+            if (x < width - 1) tail = floodVisit(i + 1, pixels, outside, queue, tail);
+            if (y > 0) tail = floodVisit(i - width, pixels, outside, queue, tail);
+            if (y < height - 1) tail = floodVisit(i + width, pixels, outside, queue, tail);
         }
         return outside;
     }
@@ -929,32 +958,32 @@ public final class DynamicCreatureIcons {
      * (a square max-filter of the alpha channel, done separably: two cheap 1-D passes).
      * When {@code only} is given, only those pixels may receive the edge.
      */
-    private static void outline(BufferedImage canvas, int width, int argb, boolean[] only) {
-        int w = canvas.getWidth(), h = canvas.getHeight();
-        int[] pixels = canvas.getRGB(0, 0, w, h, null, 0, w);
-        int[] alpha = new int[w * h], horizontal = new int[w * h];
+    private static void outline(BufferedImage canvas, int edgeWidth, int argb, boolean[] only) {
+        int canvasWidth = canvas.getWidth(), canvasHeight = canvas.getHeight();
+        int[] pixels = canvas.getRGB(0, 0, canvasWidth, canvasHeight, null, 0, canvasWidth);
+        int[] alpha = new int[canvasWidth * canvasHeight], horizontal = new int[canvasWidth * canvasHeight];
         for (int i = 0; i < pixels.length; i++) alpha[i] = pixels[i] >>> 24;
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++) {
+        for (int y = 0; y < canvasHeight; y++)
+            for (int x = 0; x < canvasWidth; x++) {
                 int best = 0;
-                for (int dx = Math.max(0, x - width); dx <= Math.min(w - 1, x + width); dx++) best = Math.max(best, alpha[y * w + dx]);
-                horizontal[y * w + x] = best;
+                for (int dx = Math.max(0, x - edgeWidth); dx <= Math.min(canvasWidth - 1, x + edgeWidth); dx++) best = Math.max(best, alpha[y * canvasWidth + dx]);
+                horizontal[y * canvasWidth + x] = best;
             }
         int colour = argb & 0xFFFFFF;
-        for (int x = 0; x < w; x++)
-            for (int y = 0; y < h; y++) {
+        for (int x = 0; x < canvasWidth; x++)
+            for (int y = 0; y < canvasHeight; y++) {
                 int best = 0;
-                for (int dy = Math.max(0, y - width); dy <= Math.min(h - 1, y + width); dy++) best = Math.max(best, horizontal[dy * w + x]);
-                int i = y * w + x, a = pixels[i] >>> 24;
-                if (best == 0 || a == 255 || (only != null && !only[i] && a == 0)) continue;
+                for (int dy = Math.max(0, y - edgeWidth); dy <= Math.min(canvasHeight - 1, y + edgeWidth); dy++) best = Math.max(best, horizontal[dy * canvasWidth + x]);
+                int i = y * canvasWidth + x, pixelAlpha = pixels[i] >>> 24;
+                if (best == 0 || pixelAlpha == 255 || (only != null && !only[i] && pixelAlpha == 0)) continue;
                 // Composite the original pixel over the edge colour.
-                int r = (((pixels[i] >>> 16) & 0xFF) * a + ((colour >>> 16) & 0xFF) * (255 - a)) / 255;
-                int gr = (((pixels[i] >>> 8) & 0xFF) * a + ((colour >>> 8) & 0xFF) * (255 - a)) / 255;
-                int b = ((pixels[i] & 0xFF) * a + (colour & 0xFF) * (255 - a)) / 255;
-                int outA = Math.max(a, best);
-                pixels[i] = (outA << 24) | (r << 16) | (gr << 8) | b;
+                int red = (((pixels[i] >>> 16) & 0xFF) * pixelAlpha + ((colour >>> 16) & 0xFF) * (255 - pixelAlpha)) / 255;
+                int green = (((pixels[i] >>> 8) & 0xFF) * pixelAlpha + ((colour >>> 8) & 0xFF) * (255 - pixelAlpha)) / 255;
+                int blue = ((pixels[i] & 0xFF) * pixelAlpha + (colour & 0xFF) * (255 - pixelAlpha)) / 255;
+                int resultAlpha = Math.max(pixelAlpha, best);
+                pixels[i] = (resultAlpha << 24) | (red << 16) | (green << 8) | blue;
             }
-        canvas.setRGB(0, 0, w, h, pixels, 0, w);
+        canvas.setRGB(0, 0, canvasWidth, canvasHeight, pixels, 0, canvasWidth);
     }
 
     /** "Wyvern_Fire" -> "WF", "SkeletonArcher" -> "SA", "Yeti" -> "Ye", unknown -> "?". */
@@ -1008,14 +1037,17 @@ public final class DynamicCreatureIcons {
 
     /**
      * Orthographic front view of a blockymodel's head subtree. The head node's own pose is
-     * ignored so the face always looks straight out; child rotations are honoured. Faces are
-     * drawn back to front (painter's algorithm) with alpha cut-out and simple flat shading.
+     * ignored so the face always looks straight out; child rotations are honoured. A per-pixel
+     * depth buffer decides what is in front, with alpha cut-out and simple flat shading.
      */
     static final class ModelFace {
         private ModelFace() { }
 
-        /** One textured parallelogram: origin, two edge vectors, and its texture rectangle. */
-        /** {@code inverted}: from a negatively stretched (mirrored) shape, so its outward side is b x a reversed. */
+        /**
+         * One textured parallelogram: origin, two edge vectors, and its texture rectangle.
+         * {@code inverted}: from a negatively stretched (mirrored) shape, so its outward side is b x a
+         * reversed.
+         */
         private record Face(double[] origin, double[] a, double[] b, JsonObject layout,
                             double texWidth, double texHeight, double shade, Texture texture, boolean doubleSided, boolean inverted) { }
         /** Decoded texture pixels. */
@@ -1046,6 +1078,10 @@ public final class DynamicCreatureIcons {
         /** A legless creature whose side view is at least this much wider than tall is drawn side-on. */
         static final double LONG_BODY = 1.2;
 
+        /**
+         * Draws a creature's face from its model, or its side view for long legless bodies (fish,
+         * eels, snakes). Null when the model or texture can't be read or nothing usable is drawn.
+         */
         static BufferedImage render(Source source) {
             if (source.model() == null || source.texture() == null) return null;
             JsonObject model = readJson(source.model());
@@ -1081,7 +1117,7 @@ public final class DynamicCreatureIcons {
                 JsonObject shape = jsonObject(node.get("shape"));
                 String type = shape == null ? null : jsonString(shape.get("type"));
                 if (name != null && ("box".equals(type) || "quad".equals(type))) {
-                    String lower = name.toLowerCase(java.util.Locale.ROOT);
+                    String lower = name.toLowerCase(Locale.ROOT);
                     if (lower.contains("leg") || lower.contains("thigh") || lower.contains("calf")
                             || lower.contains("foot") || lower.contains("feet")) return true;
                 }
@@ -1135,21 +1171,21 @@ public final class DynamicCreatureIcons {
 
         /** Turns every face by the camera angle: yaw about the vertical axis, then pitch. */
         private static List<Face> view(List<Face> faces, double yaw, double pitch) {
-            double cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
-            double[] r = multiply(new double[]{1, 0, 0, 0, cp, -sp, 0, sp, cp}, new double[]{cy, 0, sy, 0, 1, 0, -sy, 0, cy});
+            double cosYaw = Math.cos(yaw), sinYaw = Math.sin(yaw), cosPitch = Math.cos(pitch), sinPitch = Math.sin(pitch);
+            double[] rotation = multiply(new double[]{1, 0, 0, 0, cosPitch, -sinPitch, 0, sinPitch, cosPitch}, new double[]{cosYaw, 0, sinYaw, 0, 1, 0, -sinYaw, 0, cosYaw});
             List<Face> turned = new ArrayList<>(faces.size());
-            for (Face f : faces)
-                turned.add(new Face(apply(r, f.origin()), apply(r, f.a()), apply(r, f.b()), f.layout(),
-                        f.texWidth(), f.texHeight(), f.shade(), f.texture(), f.doubleSided(), f.inverted()));
+            for (Face face : faces)
+                turned.add(new Face(apply(rotation, face.origin()), apply(rotation, face.a()), apply(rotation, face.b()), face.layout(),
+                        face.texWidth(), face.texHeight(), face.shade(), face.texture(), face.doubleSided(), face.inverted()));
             return turned;
         }
 
         /** A child node's frame: its parent's frame moved by its position and turned by its rotation. */
         private static Frame child(Frame parent, JsonObject node) {
             double[] position = vector(node.get("position"), 0);
-            JsonObject q = jsonObject(node.get("orientation"));
-            double[] rotation = q == null ? IDENTITY : quaternion(jsonNumber(q.get("w"), 1), jsonNumber(q.get("x"), 0),
-                    jsonNumber(q.get("y"), 0), jsonNumber(q.get("z"), 0));
+            JsonObject orientation = jsonObject(node.get("orientation"));
+            double[] rotation = orientation == null ? IDENTITY : quaternion(jsonNumber(orientation.get("w"), 1), jsonNumber(orientation.get("x"), 0),
+                    jsonNumber(orientation.get("y"), 0), jsonNumber(orientation.get("z"), 0));
             return new Frame(multiply(parent.rotation(), rotation), add(parent.origin(), apply(parent.rotation(), position)));
         }
 
@@ -1260,42 +1296,43 @@ public final class DynamicCreatureIcons {
                 // number of mirrored axes flips which side of each face is the outside.
                 boolean inverted = stretch[0] * stretch[1] * stretch[2] < 0;
                 double[] half = {size[0] * stretch[0] / 2, size[1] * stretch[1] / 2, size[2] * stretch[2] / 2};
-                for (int k = 0; k < KEYS.length; k++) {
-                    JsonObject layout = jsonObject(layouts.get(KEYS[k]));
+                for (int side = 0; side < KEYS.length; side++) {
+                    JsonObject layout = jsonObject(layouts.get(KEYS[side]));
                     if (layout == null) continue;
-                    double[] corner = new double[3], a = new double[3], b = new double[3];
+                    double[] corner = new double[3], edgeA = new double[3], edgeB = new double[3];
                     for (int i = 0; i < 3; i++) {
-                        corner[i] = offset[i] + SIGN[k][i] * half[i];
-                        a[i] = AXIS_A[k][i] * 2 * half[i];
-                        b[i] = AXIS_B[k][i] * 2 * half[i];
+                        corner[i] = offset[i] + SIGN[side][i] * half[i];
+                        edgeA[i] = AXIS_A[side][i] * 2 * half[i];
+                        edgeB[i] = AXIS_B[side][i] * 2 * half[i];
                     }
-                    faces.add(face(frame, corner, a, b, layout, size[TEX_AXES[k][0]], size[TEX_AXES[k][1]], SHADE[k], texture, doubleSided, inverted));
+                    faces.add(face(frame, corner, edgeA, edgeB, layout, size[TEX_AXES[side][0]], size[TEX_AXES[side][1]], SHADE[side], texture, doubleSided, inverted));
                 }
             } else {
                 // A quad is one face in the plane through its offset, facing its normal.
-                int k = switch (String.valueOf(jsonString(settings.get("normal")))) {
+                int side = switch (String.valueOf(jsonString(settings.get("normal")))) {
                     case "-Z" -> 1; case "+X" -> 2; case "-X" -> 3; case "+Y" -> 4; case "-Y" -> 5; default -> 0;
                 };
                 JsonObject layout = jsonObject(layouts.get("front"));
-                if (layout == null) layout = jsonObject(layouts.get(KEYS[k]));
+                if (layout == null) layout = jsonObject(layouts.get(KEYS[side]));
                 if (layout == null) return;
-                double lengthA = size[0] * stretch[axisOf(AXIS_A[k])], lengthB = size[1] * stretch[axisOf(AXIS_B[k])];
-                double[] corner = new double[3], a = new double[3], b = new double[3];
+                double lengthA = size[0] * stretch[axisOf(AXIS_A[side])], lengthB = size[1] * stretch[axisOf(AXIS_B[side])];
+                double[] corner = new double[3], edgeA = new double[3], edgeB = new double[3];
                 for (int i = 0; i < 3; i++) {
-                    a[i] = AXIS_A[k][i] * lengthA;
-                    b[i] = AXIS_B[k][i] * lengthB;
-                    corner[i] = offset[i] - a[i] / 2 - b[i] / 2;
+                    edgeA[i] = AXIS_A[side][i] * lengthA;
+                    edgeB[i] = AXIS_B[side][i] * lengthB;
+                    corner[i] = offset[i] - edgeA[i] / 2 - edgeB[i] / 2;
                 }
                 // Only the two in-plane stretches move a quad's corners, so only they can mirror it.
-                boolean inverted = stretch[axisOf(AXIS_A[k])] * stretch[axisOf(AXIS_B[k])] < 0;
-                faces.add(face(frame, corner, a, b, layout, size[0], size[1], SHADE[k], texture, doubleSided, inverted));
+                boolean inverted = stretch[axisOf(AXIS_A[side])] * stretch[axisOf(AXIS_B[side])] < 0;
+                faces.add(face(frame, corner, edgeA, edgeB, layout, size[0], size[1], SHADE[side], texture, doubleSided, inverted));
             }
         }
 
-        private static Face face(Frame frame, double[] corner, double[] a, double[] b, JsonObject layout,
+        /** Moves a face from its own node's space into head space. */
+        private static Face face(Frame frame, double[] corner, double[] edgeA, double[] edgeB, JsonObject layout,
                                  double texWidth, double texHeight, double shade, Texture texture, boolean doubleSided, boolean inverted) {
-            return new Face(add(frame.origin(), apply(frame.rotation(), corner)), apply(frame.rotation(), a),
-                    apply(frame.rotation(), b), layout, texWidth, texHeight, shade, texture, doubleSided, inverted);
+            return new Face(add(frame.origin(), apply(frame.rotation(), corner)), apply(frame.rotation(), edgeA),
+                    apply(frame.rotation(), edgeB), layout, texWidth, texHeight, shade, texture, doubleSided, inverted);
         }
 
         private static int axisOf(double[] direction) {
@@ -1331,58 +1368,59 @@ public final class DynamicCreatureIcons {
             double scale = size * 0.96 / span, centreX = (minX + maxX) / 2, centreY = (minY + maxY) / 2;
             int[] pixels = new int[size * size];
             float[] depth = new float[size * size]; // Nearest drawn depth per pixel (larger = nearer the camera).
-            java.util.Arrays.fill(depth, Float.NEGATIVE_INFINITY);
+            Arrays.fill(depth, Float.NEGATIVE_INFINITY);
             for (Face face : visible) {
                 // Screen-space parallelogram: p = origin + s*A + t*B, s and t in [0, 1).
-                double ox = face.origin()[0], oy = -face.origin()[1];
-                double ax = face.a()[0], ay = -face.a()[1], bx = face.b()[0], by = -face.b()[1];
-                double det = ax * by - bx * ay;
-                if (Math.abs(det) < 1e-9) continue;
-                double[] xs = {ox, ox + ax, ox + bx, ox + ax + bx}, ys = {oy, oy + ay, oy + by, oy + ay + by};
-                int x0 = Math.max(0, (int) Math.floor(toPixel(min(xs), centreX, scale, size)));
-                int x1 = Math.min(size - 1, (int) Math.ceil(toPixel(max(xs), centreX, scale, size)));
-                int y0 = Math.max(0, (int) Math.floor(toPixel(min(ys), centreY, scale, size)));
-                int y1 = Math.min(size - 1, (int) Math.ceil(toPixel(max(ys), centreY, scale, size)));
+                double originX = face.origin()[0], originY = -face.origin()[1];
+                double edgeAX = face.a()[0], edgeAY = -face.a()[1], edgeBX = face.b()[0], edgeBY = -face.b()[1];
+                double determinant = edgeAX * edgeBY - edgeBX * edgeAY;
+                if (Math.abs(determinant) < 1e-9) continue;
+                double[] cornerXs = {originX, originX + edgeAX, originX + edgeBX, originX + edgeAX + edgeBX}, cornerYs = {originY, originY + edgeAY, originY + edgeBY, originY + edgeAY + edgeBY};
+                int firstX = Math.max(0, (int) Math.floor(toPixel(min(cornerXs), centreX, scale, size)));
+                int lastX = Math.min(size - 1, (int) Math.ceil(toPixel(max(cornerXs), centreX, scale, size)));
+                int firstY = Math.max(0, (int) Math.floor(toPixel(min(cornerYs), centreY, scale, size)));
+                int lastY = Math.min(size - 1, (int) Math.ceil(toPixel(max(cornerYs), centreY, scale, size)));
                 // Texture mapping, as the client does it (checked against every NPC model): the UV
                 // offset is where the face's top-left corner lands. Mirroring reverses the face's
                 // own axis, then the angle turns the texture rectangle clockwise about the offset,
                 // so a mirrored or turned rectangle extends left/up from the offset, not right/down.
-                // u = u0 + s*w*su + t*h*tu and v = v0 + s*w*sv + t*h*tv, with (su,sv) and (tu,tv)
-                // the face's two edge directions in the texture.
+                // u = offsetU + s*textureWidth*uPerS + t*textureHeight*uPerT, and v the same way with
+                // vPerS and vPerT. (uPerS, vPerS) and (uPerT, vPerT) are the face's two edge directions
+                // in the texture.
                 JsonObject mirror = jsonObject(face.layout().get("mirror"));
-                int sx = mirror != null && Boolean.TRUE.equals(jsonBool(mirror.get("x"))) ? -1 : 1;
-                int ty = mirror != null && Boolean.TRUE.equals(jsonBool(mirror.get("y"))) ? -1 : 1;
+                int mirrorX = mirror != null && Boolean.TRUE.equals(jsonBool(mirror.get("x"))) ? -1 : 1;
+                int mirrorY = mirror != null && Boolean.TRUE.equals(jsonBool(mirror.get("y"))) ? -1 : 1;
                 int quarter = Math.floorMod((int) Math.round(jsonNumber(face.layout().get("angle"), 0) / 90.0), 4);
                 // Edge directions (sx, 0) and (0, ty) turned clockwise by quarter turns (texture v points down).
-                int su, sv, tu, tv;
+                int uPerS, vPerS, uPerT, vPerT;
                 switch (quarter) {
-                    case 1 -> { su = 0; sv = sx; tu = -ty; tv = 0; }
-                    case 2 -> { su = -sx; sv = 0; tu = 0; tv = -ty; }
-                    case 3 -> { su = 0; sv = -sx; tu = ty; tv = 0; }
-                    default -> { su = sx; sv = 0; tu = 0; tv = ty; }
+                    case 1 -> { uPerS = 0; vPerS = mirrorX; uPerT = -mirrorY; vPerT = 0; }
+                    case 2 -> { uPerS = -mirrorX; vPerS = 0; uPerT = 0; vPerT = -mirrorY; }
+                    case 3 -> { uPerS = 0; vPerS = -mirrorX; uPerT = mirrorY; vPerT = 0; }
+                    default -> { uPerS = mirrorX; vPerS = 0; uPerT = 0; vPerT = mirrorY; }
                 }
-                double w = face.texWidth(), h = face.texHeight();
-                JsonObject uv = jsonObject(face.layout().get("offset"));
-                double u0 = uv == null ? 0 : jsonNumber(uv.get("x"), 0), v0 = uv == null ? 0 : jsonNumber(uv.get("y"), 0);
+                double textureWidth = face.texWidth(), textureHeight = face.texHeight();
+                JsonObject textureOffset = jsonObject(face.layout().get("offset"));
+                double offsetU = textureOffset == null ? 0 : jsonNumber(textureOffset.get("x"), 0), offsetV = textureOffset == null ? 0 : jsonNumber(textureOffset.get("y"), 0);
                 Texture texture = face.texture();
-                for (int py = y0; py <= y1; py++) {
-                    double dy = (py + 0.5 - size / 2.0) / scale + centreY - oy;
-                    for (int px = x0; px <= x1; px++) {
-                        double dx = (px + 0.5 - size / 2.0) / scale + centreX - ox;
-                        double s = (dx * by - bx * dy) / det, t = (ax * dy - dx * ay) / det;
+                for (int pixelY = firstY; pixelY <= lastY; pixelY++) {
+                    double dy = (pixelY + 0.5 - size / 2.0) / scale + centreY - originY;
+                    for (int pixelX = firstX; pixelX <= lastX; pixelX++) {
+                        double dx = (pixelX + 0.5 - size / 2.0) / scale + centreX - originX;
+                        double s = (dx * edgeBY - edgeBX * dy) / determinant, t = (edgeAX * dy - dx * edgeAY) / determinant;
                         if (s < 0 || s >= 1 || t < 0 || t >= 1) continue;
                         // Depth of this point on the face; skip it when something nearer is already drawn
                         // (DEPTH_TIE lets a later face in the same plane draw over an earlier one).
                         double z = face.origin()[2] + s * face.a()[2] + t * face.b()[2];
-                        int at = py * size + px;
-                        if (z < depth[at] - DEPTH_TIE) continue;
-                        double sw = s * w, th = t * h;
-                        int u = (int) Math.floor(u0 + sw * su + th * tu), v = (int) Math.floor(v0 + sw * sv + th * tv);
-                        if (u < 0 || v < 0 || u >= texture.width() || v >= texture.height()) continue;
-                        int argb = texture.argb()[v * texture.width() + u];
+                        int pixelIndex = pixelY * size + pixelX;
+                        if (z < depth[pixelIndex] - DEPTH_TIE) continue;
+                        double alongWidth = s * textureWidth, alongHeight = t * textureHeight;
+                        int textureX = (int) Math.floor(offsetU + alongWidth * uPerS + alongHeight * uPerT), textureY = (int) Math.floor(offsetV + alongWidth * vPerS + alongHeight * vPerT);
+                        if (textureX < 0 || textureY < 0 || textureX >= texture.width() || textureY >= texture.height()) continue;
+                        int argb = texture.argb()[textureY * texture.width() + textureX];
                         if ((argb >>> 24) < 128) continue; // Alpha cut-out, as in game.
-                        pixels[at] = 0xFF000000 | shade(argb, face.shade());
-                        depth[at] = (float) Math.max(depth[at], z);
+                        pixels[pixelIndex] = 0xFF000000 | shade(argb, face.shade());
+                        depth[pixelIndex] = (float) Math.max(depth[pixelIndex], z);
                     }
                 }
             }
@@ -1391,15 +1429,16 @@ public final class DynamicCreatureIcons {
             int drawn = 0;
             for (int pixel : pixels) if (pixel != 0) drawn++;
             if (drawn < MIN_FACE_COVERAGE * size * size) return null;
-            BufferedImage image = new BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB);
-            image.setRGB(0, 0, size, size, pixels, 0, size);
+            BufferedImage image = DapperMapUtil.wrapArgb(pixels, size, size);
             return image;
         }
 
+        /** Model units to a pixel position in the square icon. */
         private static double toPixel(double value, double centre, double scale, int size) {
             return (value - centre) * scale + size / 2.0;
         }
 
+        /** A colour darkened by a face's fixed light level (no real lighting). */
         private static int shade(int argb, double factor) {
             int r = (int) (((argb >>> 16) & 0xFF) * factor), g = (int) (((argb >>> 8) & 0xFF) * factor), b = (int) ((argb & 0xFF) * factor);
             return (r << 16) | (g << 8) | b;
@@ -1448,12 +1487,13 @@ public final class DynamicCreatureIcons {
             int length = horizontal ? width : height;
             int[] ramp = new int[256];
             for (int level = 0; level < 256; level++) {
-                int at = length <= 1 ? 0 : level * (length - 1) / 255;
-                ramp[level] = horizontal ? image.getRGB(at, height / 2) : image.getRGB(width / 2, at);
+                int position = length <= 1 ? 0 : level * (length - 1) / 255;
+                ramp[level] = horizontal ? image.getRGB(position, height / 2) : image.getRGB(width / 2, position);
             }
             return ramp;
         }
 
+        /** A common asset parsed as a JSON object, or null when missing or unreadable. */
         private static JsonObject readJson(String path) {
             byte[] bytes = commonBytes(path);
             if (bytes == null) return null;
@@ -1467,23 +1507,25 @@ public final class DynamicCreatureIcons {
 
         // Small vector helpers (row-major 3x3 matrices).
         private static double[] quaternion(double w, double x, double y, double z) {
-            double n = Math.sqrt(w * w + x * x + y * y + z * z);
-            if (n < 1e-9) return IDENTITY;
-            w /= n; x /= n; y /= n; z /= n;
+            double length = Math.sqrt(w * w + x * x + y * y + z * z);
+            if (length < 1e-9) return IDENTITY;
+            w /= length; x /= length; y /= length; z /= length;
             return new double[]{1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
                     2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
                     2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)};
         }
-        private static double[] multiply(double[] m, double[] n) {
-            double[] r = new double[9];
-            for (int i = 0; i < 3; i++)
-                for (int j = 0; j < 3; j++)
-                    r[i * 3 + j] = m[i * 3] * n[j] + m[i * 3 + 1] * n[3 + j] + m[i * 3 + 2] * n[6 + j];
-            return r;
+        /** Matrix product: applies {@code right} first, then {@code left}. */
+        private static double[] multiply(double[] left, double[] right) {
+            double[] product = new double[9];
+            for (int row = 0; row < 3; row++)
+                for (int column = 0; column < 3; column++)
+                    product[row * 3 + column] = left[row * 3] * right[column] + left[row * 3 + 1] * right[3 + column] + left[row * 3 + 2] * right[6 + column];
+            return product;
         }
-        private static double[] apply(double[] m, double[] v) {
-            return new double[]{m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
-                    m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]};
+        /** Turns a vector by a matrix. */
+        private static double[] apply(double[] matrix, double[] vector) {
+            return new double[]{matrix[0] * vector[0] + matrix[1] * vector[1] + matrix[2] * vector[2],
+                    matrix[3] * vector[0] + matrix[4] * vector[1] + matrix[5] * vector[2], matrix[6] * vector[0] + matrix[7] * vector[1] + matrix[8] * vector[2]};
         }
         private static double[] add(double[] a, double[] b) {
             return new double[]{a[0] + b[0], a[1] + b[1], a[2] + b[2]};
@@ -1491,10 +1533,11 @@ public final class DynamicCreatureIcons {
         private static double min(double[] values) { double r = values[0]; for (double v : values) r = Math.min(r, v); return r; }
         private static double max(double[] values) { double r = values[0]; for (double v : values) r = Math.max(r, v); return r; }
 
+        /** Reads {"x", "y", "z"}; {@code fallback} fills in missing numbers. */
         private static double[] vector(JsonElement element, double fallback) {
-            JsonObject o = jsonObject(element);
-            return o == null ? new double[]{fallback, fallback, fallback}
-                    : new double[]{jsonNumber(o.get("x"), fallback), jsonNumber(o.get("y"), fallback), jsonNumber(o.get("z"), fallback)};
+            JsonObject object = jsonObject(element);
+            return object == null ? new double[]{fallback, fallback, fallback}
+                    : new double[]{jsonNumber(object.get("x"), fallback), jsonNumber(object.get("y"), fallback), jsonNumber(object.get("z"), fallback)};
         }
     }
 
@@ -1516,6 +1559,7 @@ public final class DynamicCreatureIcons {
         return name;
     }
 
+    /** A common asset decoded as an image; null when missing, unreadable or over 4096 pixels a side. */
     static BufferedImage readImage(String path) {
         byte[] bytes = commonBytes(path);
         if (bytes == null) return null;
@@ -1523,13 +1567,14 @@ public final class DynamicCreatureIcons {
         return image == null || image.getWidth() > 4096 || image.getHeight() > 4096 ? null : image;
     }
 
-    /** Area-averaged downscale via successive halving, then a final bicubic step. */
+    /** Area-averaged downscale via successive halving, then a final bilinear step. */
     private static BufferedImage scale(BufferedImage source, int size) {
         BufferedImage current = source;
         while (current.getWidth() / 2 >= size) current = resize(current, current.getWidth() / 2);
         return current.getWidth() == size ? current : resize(current, size);
     }
 
+    /** One smooth (bilinear) resize to a square. */
     private static BufferedImage resize(BufferedImage source, int size) {
         BufferedImage out = new BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB);
         Graphics2D g = out.createGraphics();

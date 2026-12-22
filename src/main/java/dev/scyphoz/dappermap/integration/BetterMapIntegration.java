@@ -5,8 +5,11 @@ import com.hypixel.hytale.server.core.plugin.PluginBase;
 import com.hypixel.hytale.server.core.plugin.PluginManager;
 import dev.scyphoz.dappermap.dynamic.DynamicAssetPublisher;
 import dev.scyphoz.dappermap.util.DapperMapUtil;
+
+import java.awt.Color;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -16,8 +19,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * DapperMap deliberately does not link against BetterMap at compile time. BetterMap's icons and
  * cave colours are read reflectively through its own plugin class loader, and its waypoints
  * arrive through its world-map provider, keeping DapperMap usable as a standalone mod. Cave
- * terrain is DapperMap's own (Cave Map, see DynamicCaveRenderer); BetterMap's cave mode is no
- * longer used.
+ * terrain is DapperMap's own (Cave Map, see DynamicCaveRenderer); BetterMap's cave mode is
+ * not used.
  */
 public final class BetterMapIntegration {
     private static final PluginIdentifier BETTERMAP_ID =
@@ -57,7 +60,7 @@ public final class BetterMapIntegration {
      * NativeWorldMapIntegration from BetterMap's world-map provider. Off the world thread.
      */
     public static DynamicAssetPublisher.PreparedAsset prepareIconAsset(
-            String icon, java.awt.Color tint, String playerSlug) {
+            String icon, Color tint, String playerSlug) {
         String image = NativeWorldMapIntegration.markerImage(icon);
         if (playerSlug == null || playerSlug.isBlank() || image == null) return null;
         String filename = NativeWorldMapIntegration.fileName(image);
@@ -89,8 +92,7 @@ public final class BetterMapIntegration {
      * BetterMap's class loader when an enabled BetterMap is installed, else null. Only the plugin
      * itself is required: DapperMap reads waypoints through BetterMap's world-map provider and
      * needs nothing else from BetterMap at start-up, so a change to an unrelated BetterMap class
-     * (previously WaypointManager.getUserMarkers, never called) can no longer switch the whole
-     * integration off.
+     * can't switch the whole integration off.
      */
     private static ClassLoader resolve() {
         try {
@@ -112,6 +114,7 @@ public final class BetterMapIntegration {
         }
     }
 
+    /** Forgets what was read from BetterMap after it was unloaded or reloaded. */
     private static void clearResolved() {
         if (resolvedLoader != null) {
             ICON_BYTES.clear();
@@ -145,7 +148,7 @@ public final class BetterMapIntegration {
             Class<?> builder = Class.forName("dev.ninesliced.providers.CaveModeImageBuilder", true, loader);
             colours = new int[PALETTE_FIELDS.length];
             for (int i = 0; i < PALETTE_FIELDS.length; i++) {
-                java.lang.reflect.Field field = builder.getDeclaredField(PALETTE_FIELDS[i]);
+                Field field = builder.getDeclaredField(PALETTE_FIELDS[i]);
                 field.setAccessible(true);
                 int rgba = field.getInt(null);
                 // Stored as RGBA (red in the top byte): converted to opaque ARGB.

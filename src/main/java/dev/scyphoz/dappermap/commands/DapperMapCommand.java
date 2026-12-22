@@ -3,11 +3,11 @@ package dev.scyphoz.dappermap.commands;
 import com.hypixel.hytale.component.Ref;
 import com.hypixel.hytale.component.Store;
 import com.hypixel.hytale.server.core.Message;
+import com.hypixel.hytale.server.core.command.system.AbstractCommand;
 import com.hypixel.hytale.server.core.command.system.CommandContext;
 import com.hypixel.hytale.server.core.command.system.CommandSender;
 import com.hypixel.hytale.server.core.command.system.arguments.system.RequiredArg;
 import com.hypixel.hytale.server.core.command.system.arguments.types.ArgTypes;
-import com.hypixel.hytale.server.core.command.system.AbstractCommand;
 import com.hypixel.hytale.server.core.command.system.basecommands.AbstractPlayerCommand;
 import com.hypixel.hytale.server.core.entity.entities.Player;
 import com.hypixel.hytale.server.core.permissions.PermissionQuery;
@@ -16,29 +16,36 @@ import com.hypixel.hytale.server.core.universe.world.World;
 import com.hypixel.hytale.server.core.universe.world.storage.EntityStore;
 import dev.scyphoz.dappermap.DapperMap;
 import dev.scyphoz.dappermap.config.DapperMapConfig;
-import dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting;
-import dev.scyphoz.dappermap.dynamic.DynamicMinimapColours;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapColours.Key;
+import dev.scyphoz.dappermap.dynamic.DynamicMinimapColours;
+import dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting;
 import dev.scyphoz.dappermap.integration.BetterMapIntegration;
 import dev.scyphoz.dappermap.pages.DapperMapSettingsPage;
 import dev.scyphoz.dappermap.permissions.DapperMapPermissions;
 import dev.scyphoz.dappermap.permissions.SettingPermissions;
-import dev.scyphoz.dappermap.service.DapperMapSessionManager;
 import dev.scyphoz.dappermap.service.DapperMapServerLoad;
-import dev.scyphoz.dappermap.util.DapperMapUtil;
+import dev.scyphoz.dappermap.service.DapperMapSessionManager;
 import dev.scyphoz.dappermap.util.DapperMapUtil.Lang;
-import static dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting.*;
-import javax.annotation.Nonnull;
+import dev.scyphoz.dappermap.util.DapperMapUtil;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.function.BiConsumer;
+import java.util.function.ObjIntConsumer;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import javax.annotation.Nonnull;
+
+import static dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting.*;
 
 /**
  * Builds the player and administrator command trees, grouped like the settings page tabs:
- * {@code /mm display|markers|info|integration <setting> <value>}, plus {@code position},
+ * {@code /dappermap display|markers|info|integration <setting> <value>}, plus {@code position},
  * {@code colours} and the general commands. Every setting is one row of {@link #SETTINGS}, shared
  * by both trees, so each change has exactly one command and one set of accepted values.
  *
@@ -47,6 +54,10 @@ import java.util.stream.Collectors;
 public class DapperMapCommand extends AbstractPlayerCommand {
     private final DapperMapSessionManager sessions;
 
+    /**
+     * Builds the whole command tree once, at plugin setup: the player commands, then the same
+     * commands again under "admin" (which edit the server defaults), then the admin tools.
+     */
     public DapperMapCommand(String name, String description, DapperMapSessionManager sessions) {
         super(name, description);
         this.sessions = sessions;
@@ -77,10 +88,10 @@ public class DapperMapCommand extends AbstractPlayerCommand {
     /** A change's confirmation text (after "DapperMap ", in the player's language) and whether anything was changed. */
     private record Result(boolean changed, String message) { }
 
-    /** Applies one value; returns null when the value isn't one the setting accepts. {@code l}: reply language. */
+    /** Applies one value; returns null when the value isn't one the setting accepts. {@code lang}: reply language. */
     @FunctionalInterface
     private interface Applier {
-        Result apply(DynamicMinimapSetting settings, String value, String extra, Player player, Lang l);
+        Result apply(DynamicMinimapSetting settings, String value, String extra, Player player, Lang lang);
     }
 
     /** A full dappermap.lang key, as Hytale resolves command and argument descriptions on the client. */
@@ -94,13 +105,13 @@ public class DapperMapCommand extends AbstractPlayerCommand {
     }
 
     /** A setting's name for confirmations, in the reply language (key "command.<node>"). */
-    private static String settingName(Lang l, String group, String name, String description) {
-        return l.get("command." + nodeOf(group, name), label(description));
+    private static String settingName(Lang lang, String group, String name, String description) {
+        return lang.get("command." + nodeOf(group, name), label(description));
     }
 
     /** "on"/"off" in the reply language. */
-    private static String onOff(boolean value, Lang l) {
-        return value ? l.get("reply.on", "on") : l.get("reply.off", "off");
+    private static String onOff(boolean value, Lang lang) {
+        return value ? lang.get("reply.on", "on") : lang.get("reply.off", "off");
     }
 
     /**
@@ -131,128 +142,128 @@ public class DapperMapCommand extends AbstractPlayerCommand {
     private static final List<Setting> SETTINGS = new ArrayList<>();
     static {
         // Display
-        add("display", "zoom", Arg.WORD, "close|medium|far|<" + ZOOM_MIN + ".." + ZOOM_MAX + ">", "Zoom Radius (presets 48, 96, 160 blocks)", (s, v, e, p, l) -> {
-            int zoom = switch (v) { case "close" -> 48; case "medium" -> 96; case "far" -> 160; default -> parseRanged(v, ZOOM_MIN, ZOOM_MAX); };
+        add("display", "zoom", Arg.WORD, "close|medium|far|<" + ZOOM_MIN + ".." + ZOOM_MAX + ">", "Zoom Radius (presets 48, 96, 160 blocks)", (settings, value, extra, player, lang) -> {
+            int zoom = switch (value) { case "close" -> 48; case "medium" -> 96; case "far" -> 160; default -> parseRanged(value, ZOOM_MIN, ZOOM_MAX); };
             if (zoom < 0) return null;
-            s.zoomBlocks = zoom;
-            return done(value(l, "display", "zoom", "Zoom Radius", l.format("unit.blocks", zoom + " blocks", "value", zoom)));
+            settings.zoomBlocks = zoom;
+            return done(value(lang, "display", "zoom", "Zoom Radius", lang.format("unit.blocks", zoom + " blocks", "value", zoom)));
         });
-        number("display", "size", SIZE_MIN, SIZE_MAX, "Map Size", (s, n) -> s.sizePixels = n, " px");
-        number("display", "scale", SCALE_MIN, SCALE_MAX, "Interface Scale", (s, n) -> s.interfaceScalePercent = n, "%");
-        named("display", "shape", "circle|square", SHAPE_NAMES, "Map Shape", "shape", (s, i) -> s.shape = i);
+        number("display", "size", SIZE_MIN, SIZE_MAX, "Map Size", (settings, number) -> settings.sizePixels = number, " px");
+        number("display", "scale", SCALE_MIN, SCALE_MAX, "Interface Scale", (settings, number) -> settings.interfaceScalePercent = number, "%");
+        named("display", "shape", "circle|square", SHAPE_NAMES, "Map Shape", "shape", (settings, index) -> settings.shape = index);
         named("display", "rotation", "north|player", ROTATION_NAMES, "Map Rotation: North Up or Player Facing", "rotation",
-                (s, i) -> s.rotationMode = i);
+                (settings, index) -> settings.rotationMode = index);
         // DapperMap's own cave view while underground (the Cave Map server limit can switch it off).
-        toggle("display", "cave-map", "Cave Map (cave view while underground)", (s, on) -> s.caveMap = on);
-        toggle("display", "compass-letters", "Compass Letters (N, E, S, W)", (s, on) -> s.showCompassLetters = on);
-        toggle("display", "compass-dashes", "Compass Dashes (small dashes around the map edge)", (s, on) -> s.showCompassDashes = on);
-        toggle("display", "cardinal-dashes", "Cardinal Dashes (large N, E, S, W dashes)", (s, on) -> s.showCardinalDashes = on);
-        add("display", "speed", Arg.WORD, "very-fast|fast|normal|slow", "Update Speed", (s, v, e, p, l) -> {
-            int speed = DapperMapUtil.indexOf(DapperMapConfig.SPEED_NAMES, v);
+        toggle("display", "cave-map", "Cave Map (cave view while underground)", (settings, on) -> settings.caveMap = on);
+        toggle("display", "compass-letters", "Compass Letters (N, E, S, W)", (settings, on) -> settings.showCompassLetters = on);
+        toggle("display", "compass-dashes", "Compass Dashes (small dashes around the map edge)", (settings, on) -> settings.showCompassDashes = on);
+        toggle("display", "cardinal-dashes", "Cardinal Dashes (large N, E, S, W dashes)", (settings, on) -> settings.showCardinalDashes = on);
+        add("display", "speed", Arg.WORD, "very-fast|fast|normal|slow", "Update Speed", (settings, value, extra, player, lang) -> {
+            int speed = DapperMapUtil.indexOf(DapperMapConfig.SPEED_NAMES, value);
             if (speed < 0) return null;
-            s.updateSpeed = speed;
-            return done(value(l, "display", "speed", "Update Speed",
-                    l.get("choice.speed." + speed, DapperMapConfig.SPEED_LABELS[speed])));
+            settings.updateSpeed = speed;
+            return done(value(lang, "display", "speed", "Update Speed",
+                    lang.get("choice.speed." + speed, DapperMapConfig.SPEED_LABELS[speed])));
         });
-        number("display", "resolution", RESOLUTION_MIN, RESOLUTION_MAX, "Texture Resolution", (s, n) -> s.textureResolution = n, " px");
+        number("display", "resolution", RESOLUTION_MIN, RESOLUTION_MAX, "Texture Resolution", (settings, number) -> settings.textureResolution = number, " px");
         // Font Size (percent; 100 is the standard size)
-        percent("display", "font-title", FONT_SCALE_MIN, FONT_SCALE_MAX, FONT_SCALE_STEP, "Font Size: Panel Title", (s, n) -> s.fontTitle = n);
-        percent("display", "font-headings", FONT_SCALE_MIN, FONT_SCALE_MAX, FONT_SCALE_STEP, "Font Size: Panel Headings", (s, n) -> s.fontHeadings = n);
-        percent("display", "font-values", FONT_SCALE_MIN, FONT_SCALE_MAX, FONT_SCALE_STEP, "Font Size: Panel Values", (s, n) -> s.fontValues = n);
-        percent("display", "font-compass", FONT_SCALE_MIN, FONT_SCALE_MAX, FONT_SCALE_STEP, "Font Size: Compass Letters", (s, n) -> s.fontCompass = n);
+        percent("display", "font-title", FONT_SCALE_MIN, FONT_SCALE_MAX, FONT_SCALE_STEP, "Font Size: Panel Title", (settings, number) -> settings.fontTitle = number);
+        percent("display", "font-headings", FONT_SCALE_MIN, FONT_SCALE_MAX, FONT_SCALE_STEP, "Font Size: Panel Headings", (settings, number) -> settings.fontHeadings = number);
+        percent("display", "font-values", FONT_SCALE_MIN, FONT_SCALE_MAX, FONT_SCALE_STEP, "Font Size: Panel Values", (settings, number) -> settings.fontValues = number);
+        percent("display", "font-compass", FONT_SCALE_MIN, FONT_SCALE_MAX, FONT_SCALE_STEP, "Font Size: Compass Letters", (settings, number) -> settings.fontCompass = number);
         // Markers
-        toggle("markers", "players", "Player Markers", (s, on) -> s.showOtherPlayers = on);
-        choice("markers", "player-style", "icons", "dots", "Player Marker Style", "style", (s, first) -> s.playerIcons = first);
-        toggle("markers", "player-helmets", "Player Icon Helmets", (s, on) -> s.playerIconHelmets = on);
-        toggle("markers", "creatures", "Creature Markers", (s, on) -> s.showEntities = on);
-        choice("markers", "creature-style", "icons", "dots", "Creature Marker Style", "style", (s, first) -> s.creatureIcons = first);
+        toggle("markers", "players", "Player Markers", (settings, on) -> settings.showOtherPlayers = on);
+        choice("markers", "player-style", "icons", "dots", "Player Marker Style", "style", (settings, first) -> settings.playerIcons = first);
+        toggle("markers", "player-helmets", "Player Icon Helmets", (settings, on) -> settings.playerIconHelmets = on);
+        toggle("markers", "creatures", "Creature Markers", (settings, on) -> settings.showEntities = on);
+        choice("markers", "creature-style", "icons", "dots", "Creature Marker Style", "style", (settings, first) -> settings.creatureIcons = first);
         choice("markers", "creature-filter", "all", "hostile", "Creature Filter: all creatures, or only hostile and attacking ones",
-                "creature_filter", (s, first) -> s.hostileCreaturesOnly = !first);
-        add("markers", "creature-limit", Arg.NUMBER, "16|32|64", "Creature Marker Limit", (s, v, e, p, l) -> {
-            int limit = parseRanged(v, 16, 64);
+                "creature_filter", (settings, first) -> settings.hostileCreaturesOnly = !first);
+        add("markers", "creature-limit", Arg.NUMBER, "16|32|64", "Creature Marker Limit", (settings, value, extra, player, lang) -> {
+            int limit = parseRanged(value, 16, 64);
             if (!isCreatureLimit(limit)) return null;
-            s.creatureMarkerLimit = limit;
-            return done(value(l, "markers", "creature-limit", "Creature Marker Limit", Integer.toString(limit)));
+            settings.creatureMarkerLimit = limit;
+            return done(value(lang, "markers", "creature-limit", "Creature Marker Limit", Integer.toString(limit)));
         });
-        toggle("markers", "height-filter", "Creature Height Filter", (s, on) -> s.limitMobHeight = on);
+        toggle("markers", "height-filter", "Creature Height Filter", (settings, on) -> settings.limitMobHeight = on);
         number("markers", "height-range", HEIGHT_RANGE_MIN, HEIGHT_RANGE_MAX, "Height Filter Range (blocks above and below you)",
-                (s, n) -> s.mobVerticalRange = n, " blocks");
+                (settings, number) -> settings.mobVerticalRange = number, " blocks");
         toggle("markers", "dynamic-size", "Dynamic Creature Marker Size (smaller when far above or below you)",
-                (s, on) -> s.dynamicCreatureSize = on);
+                (settings, on) -> settings.dynamicCreatureSize = on);
         named("markers", "critters", "all|ground|flying|both", CRITTER_NAMES,
                 "Critter Markers (hide harmless ground critters, flying critters, or both)", "critters",
-                (s, i) -> s.critterFilter = i);
-        toggle("markers", "memories", "Uncollected Memories", (s, on) -> s.memoryHints = on);
-        toggle("markers", "death", "Death Markers", (s, on) -> s.showDeathMarker = on);
+                (settings, index) -> settings.critterFilter = index);
+        toggle("markers", "memories", "Uncollected Memories", (settings, on) -> settings.memoryHints = on);
+        toggle("markers", "death", "Death Markers", (settings, on) -> settings.showDeathMarker = on);
         // Marker Size (percent; 100 is the standard size)
-        percent("markers", "size-creatures", MARKER_SCALE_MIN, MARKER_SCALE_MAX, MARKER_SCALE_STEP, "Marker Size: Creatures", (s, n) -> s.markerCreatures = n);
-        percent("markers", "size-players", MARKER_SCALE_MIN, MARKER_SCALE_MAX, MARKER_SCALE_STEP, "Marker Size: Players", (s, n) -> s.markerPlayers = n);
-        percent("markers", "size-map", MARKER_SCALE_MIN, MARKER_SCALE_MAX, MARKER_SCALE_STEP, "Marker Size: Map Markers (Hytale and BetterMap)", (s, n) -> s.markerMap = n);
-        percent("markers", "size-arrow", MARKER_SCALE_MIN, MARKER_SCALE_MAX, MARKER_SCALE_STEP, "Marker Size: Your Arrow", (s, n) -> s.markerArrow = n);
+        percent("markers", "size-creatures", MARKER_SCALE_MIN, MARKER_SCALE_MAX, MARKER_SCALE_STEP, "Marker Size: Creatures", (settings, number) -> settings.markerCreatures = number);
+        percent("markers", "size-players", MARKER_SCALE_MIN, MARKER_SCALE_MAX, MARKER_SCALE_STEP, "Marker Size: Players", (settings, number) -> settings.markerPlayers = number);
+        percent("markers", "size-map", MARKER_SCALE_MIN, MARKER_SCALE_MAX, MARKER_SCALE_STEP, "Marker Size: Map Markers (Hytale and BetterMap)", (settings, number) -> settings.markerMap = number);
+        percent("markers", "size-arrow", MARKER_SCALE_MIN, MARKER_SCALE_MAX, MARKER_SCALE_STEP, "Marker Size: Your Arrow", (settings, number) -> settings.markerArrow = number);
         // Info Panel
-        toggle("info", "panel", "Info Panel", (s, on) -> s.infoPanelEnabled = on);
+        toggle("info", "panel", "Info Panel", (settings, on) -> settings.infoPanelEnabled = on);
         named("info", "position", "below|above|left|right", PANEL_POSITION_NAMES, "Info Panel Position",
-                "panel_position", (s, i) -> s.infoPanelPosition = i);
+                "panel_position", (settings, index) -> settings.infoPanelPosition = index);
         named("info", "alignment", "left|centre|right", PANEL_ALIGNMENT_NAMES, "Info Panel Alignment",
-                "panel_alignment", (s, i) -> s.infoPanelTextAlignment = i);
-        toggle("info", "coordinates", "Coordinates", (s, on) -> s.showCoordinates = on);
-        toggle("info", "bearing", "Bearing", (s, on) -> s.showCompass = on);
-        toggle("info", "world-time", "World Time", (s, on) -> s.showClock = on);
+                "panel_alignment", (settings, index) -> settings.infoPanelTextAlignment = index);
+        toggle("info", "coordinates", "Coordinates", (settings, on) -> settings.showCoordinates = on);
+        toggle("info", "bearing", "Bearing", (settings, on) -> settings.showCompass = on);
+        toggle("info", "world-time", "World Time", (settings, on) -> settings.showClock = on);
         // World Time Format (named clock-format before 3.3.0); world-time itself only takes on|off.
-        add("info", "world-time-format", Arg.NUMBER, "12|24", "World Time Format: 12-hour or 24-hour", (s, v, e, p, l) -> {
-            if (!v.equals("12") && !v.equals("24")) return null;
-            s.clock24Hour = v.equals("24");
-            return done(value(l, "info", "world-time-format", "World Time Format",
-                    l.get("choice.clock_format." + s.clock24Hour, v + "-hour")));
+        add("info", "world-time-format", Arg.NUMBER, "12|24", "World Time Format: 12-hour or 24-hour", (settings, value, extra, player, lang) -> {
+            if (!value.equals("12") && !value.equals("24")) return null;
+            settings.clock24Hour = value.equals("24");
+            return done(value(lang, "info", "world-time-format", "World Time Format",
+                    lang.get("choice.clock_format." + settings.clock24Hour, value + "-hour")));
         });
-        toggle("info", "local-time", "Local Time (real-world time)", (s, on) -> s.showLocalTime = on);
+        toggle("info", "local-time", "Local Time (real-world time)", (settings, on) -> settings.showLocalTime = on);
         // Region by command name ("adelaide") or timezone id ("australia/adelaide"); "list" names them all.
-        add("info", "local-timezone", Arg.WORD, "<region>|list", "Local Time Region", (s, v, e, p, l) -> {
-            if (v.equals("list"))
-                return new Result(false, l.format("reply.local_timezone.list", "Local Time regions: {regions}.",
+        add("info", "local-timezone", Arg.WORD, "<region>|list", "Local Time Region", (settings, value, extra, player, lang) -> {
+            if (value.equals("list"))
+                return new Result(false, lang.format("reply.local_timezone.list", "Local Time regions: {regions}.",
                         "regions", String.join(", ", DapperMapUtil.LocalTimeZones.slugs())));
-            int zone = DapperMapUtil.LocalTimeZones.find(v);
+            int zone = DapperMapUtil.LocalTimeZones.find(value);
             if (zone < 0) return null;
-            s.localTimeZone = zone;
+            settings.localTimeZone = zone;
             var region = DapperMapUtil.LocalTimeZones.at(zone);
             String offset = DapperMapUtil.LocalTimeZones.offsetLabel(
                     DapperMapUtil.LocalTimeZones.offsetSeconds(zone, System.currentTimeMillis()));
-            return done(value(l, "info", "local-timezone", "Local Time Region",
+            return done(value(lang, "info", "local-timezone", "Local Time Region",
                     zone == 0 ? "UTC" : region.label() + " (" + offset + ")"));
         });
         // Local Time's own clock format (separate from world-time-format).
-        add("info", "local-time-format", Arg.NUMBER, "12|24", "Local Time Format: 12-hour or 24-hour", (s, v, e, p, l) -> {
-            if (!v.equals("12") && !v.equals("24")) return null;
-            s.localClock24Hour = v.equals("24");
-            return done(value(l, "info", "local-time-format", "Local Time Format",
-                    l.get("choice.clock_format." + s.localClock24Hour, v + "-hour")));
+        add("info", "local-time-format", Arg.NUMBER, "12|24", "Local Time Format: 12-hour or 24-hour", (settings, value, extra, player, lang) -> {
+            if (!value.equals("12") && !value.equals("24")) return null;
+            settings.localClock24Hour = value.equals("24");
+            return done(value(lang, "info", "local-time-format", "Local Time Format",
+                    lang.get("choice.clock_format." + settings.localClock24Hour, value + "-hour")));
         });
-        toggle("info", "region", "Region", (s, on) -> s.showBiome = on);
+        toggle("info", "region", "Region", (settings, on) -> settings.showBiome = on);
         // Integrations
-        toggle("integration", "worldmap", "Hytale World Map Markers", (s, on) -> s.showWorldMapMarkers = on);
-        add("integration", "bettermap", Arg.WORD, "on|off", "BetterMap Integration", (s, v, e, p, l) -> {
-            Boolean on = parseOnOff(v);
+        toggle("integration", "worldmap", "Hytale World Map Markers", (settings, on) -> settings.showWorldMapMarkers = on);
+        add("integration", "bettermap", Arg.WORD, "on|off", "BetterMap Integration", (settings, value, extra, player, lang) -> {
+            Boolean on = parseOnOff(value);
             if (on == null) return null;
             if (on && !BetterMapIntegration.isAvailable())
-                return new Result(false, l.get("reply.bettermap.missing", "BetterMap integration unchanged: BetterMap was not detected."));
-            s.betterMapEnabled = on;
-            return done(toggled(l, "integration", "bettermap", "BetterMap Integration", on));
+                return new Result(false, lang.get("reply.bettermap.missing", "BetterMap integration unchanged: BetterMap was not detected."));
+            settings.betterMapEnabled = on;
+            return done(toggled(lang, "integration", "bettermap", "BetterMap Integration", on));
         });
-        add("integration", "bettermap-markers", Arg.WORD, "on|off", "BetterMap Markers", (s, v, e, p, l) -> {
-            Boolean on = parseOnOff(v);
+        add("integration", "bettermap-markers", Arg.WORD, "on|off", "BetterMap Markers", (settings, value, extra, player, lang) -> {
+            Boolean on = parseOnOff(value);
             if (on == null) return null;
-            if (!s.betterMapEnabled || !BetterMapIntegration.isAvailable())
-                return new Result(false, l.get("reply.bettermap.markers", "BetterMap markers unchanged: turn the BetterMap integration on first."));
-            s.betterMapMarkersEnabled = on;
-            return done(toggled(l, "integration", "bettermap-markers", "BetterMap Markers", on));
+            if (!settings.betterMapEnabled || !BetterMapIntegration.isAvailable())
+                return new Result(false, lang.get("reply.bettermap.markers", "BetterMap markers unchanged: turn the BetterMap integration on first."));
+            settings.betterMapMarkersEnabled = on;
+            return done(toggled(lang, "integration", "bettermap-markers", "BetterMap Markers", on));
         });
         // Position (its own tab, a root command)
-        add("", "position", Arg.TWO_NUMBERS, "<x 0..100> <y 0..100>", "Place the minimap on screen", (s, v, e, p, l) -> {
-            int x = parseRanged(v, POSITION_MIN, POSITION_MAX), y = parseRanged(e, POSITION_MIN, POSITION_MAX);
+        add("", "position", Arg.TWO_NUMBERS, "<x 0..100> <y 0..100>", "Place the minimap on screen", (settings, value, extra, player, lang) -> {
+            int x = parseRanged(value, POSITION_MIN, POSITION_MAX), y = parseRanged(extra, POSITION_MIN, POSITION_MAX);
             if (x < 0 || y < 0) return null;
-            s.hudPositionX = x;
-            s.hudPositionY = y;
-            return done(l.format("reply.position", "Position: x={x}, y={y}.", "x", x, "y", y));
+            settings.hudPositionX = x;
+            settings.hudPositionY = y;
+            return done(lang.format("reply.position", "Position: x={x}, y={y}.", "x", x, "y", y));
         });
         // Every command must have a node in the permission table (fails at start-up, not in play).
         for (Setting setting : SETTINGS) {
@@ -267,12 +278,12 @@ public class DapperMapCommand extends AbstractPlayerCommand {
 
     /** An on|off setting. */
     private static void toggle(String group, String name, String description,
-                               java.util.function.BiConsumer<DynamicMinimapSetting, Boolean> set) {
-        add(group, name, Arg.WORD, "on|off", description, (s, v, e, p, l) -> {
-            Boolean on = parseOnOff(v);
+                               BiConsumer<DynamicMinimapSetting, Boolean> set) {
+        add(group, name, Arg.WORD, "on|off", description, (settings, value, extra, player, lang) -> {
+            Boolean on = parseOnOff(value);
             if (on == null) return null;
-            set.accept(s, on);
-            return done(toggled(l, group, name, description, on));
+            set.accept(settings, on);
+            return done(toggled(lang, group, name, description, on));
         });
     }
 
@@ -281,11 +292,11 @@ public class DapperMapCommand extends AbstractPlayerCommand {
      * names the value as the settings page does (key "choice.<choiceSet>.<value>").
      */
     private static void choice(String group, String name, String first, String second, String description,
-                               String choiceSet, java.util.function.BiConsumer<DynamicMinimapSetting, Boolean> set) {
-        add(group, name, Arg.WORD, first + "|" + second, description, (s, v, e, p, l) -> {
-            if (!v.equals(first) && !v.equals(second)) return null;
-            set.accept(s, v.equals(first));
-            return done(value(l, group, name, description, l.get("choice." + choiceSet + "." + v, v)));
+                               String choiceSet, BiConsumer<DynamicMinimapSetting, Boolean> set) {
+        add(group, name, Arg.WORD, first + "|" + second, description, (settings, value, extra, player, lang) -> {
+            if (!value.equals(first) && !value.equals(second)) return null;
+            set.accept(settings, value.equals(first));
+            return done(value(lang, group, name, description, lang.get("choice." + choiceSet + "." + value, value)));
         });
     }
 
@@ -295,25 +306,25 @@ public class DapperMapCommand extends AbstractPlayerCommand {
      * the settings page (key "choice.<choiceSet>.<index>": the page uses the same index order).
      */
     private static void named(String group, String name, String values, String[] names, String description,
-                              String choiceSet, java.util.function.ObjIntConsumer<DynamicMinimapSetting> set) {
-        add(group, name, Arg.WORD, values, description, (s, v, e, p, l) -> {
-            int index = DapperMapUtil.indexOf(names, v);
+                              String choiceSet, ObjIntConsumer<DynamicMinimapSetting> set) {
+        add(group, name, Arg.WORD, values, description, (settings, value, extra, player, lang) -> {
+            int index = DapperMapUtil.indexOf(names, value);
             if (index < 0) return null;
-            set.accept(s, index);
-            return done(value(l, group, name, description, l.get("choice." + choiceSet + "." + index, v)));
+            set.accept(settings, index);
+            return done(value(lang, group, name, description, lang.get("choice." + choiceSet + "." + index, value)));
         });
     }
 
     /** A whole-number setting within [min, max]. */
     private static void number(String group, String name, int min, int max, String description,
-                               java.util.function.ObjIntConsumer<DynamicMinimapSetting> set, String unit) {
+                               ObjIntConsumer<DynamicMinimapSetting> set, String unit) {
         // Unit keys shared with the settings page: unit.px, unit.percent, unit.blocks.
         String unitKey = switch (unit) { case " px" -> "unit.px"; case "%" -> "unit.percent"; default -> "unit.blocks"; };
-        add(group, name, Arg.NUMBER, "<" + min + ".." + max + ">", description, (s, v, e, p, l) -> {
-            int n = parseRanged(v, min, max);
-            if (n < 0) return null;
-            set.accept(s, n);
-            return done(value(l, group, name, description, l.format(unitKey, n + unit, "value", n)));
+        add(group, name, Arg.NUMBER, "<" + min + ".." + max + ">", description, (settings, value, extra, player, lang) -> {
+            int number = parseRanged(value, min, max);
+            if (number < 0) return null;
+            set.accept(settings, number);
+            return done(value(lang, group, name, description, lang.format(unitKey, number + unit, "value", number)));
         });
     }
 
@@ -322,15 +333,15 @@ public class DapperMapCommand extends AbstractPlayerCommand {
      * step (e.g. 112 -> 110 for fonts). Confirms with "Font Size: Panel Title: 110%.".
      */
     private static void percent(String group, String name, int min, int max, int step, String description,
-                                java.util.function.ObjIntConsumer<DynamicMinimapSetting> set) {
-        add(group, name, Arg.NUMBER, "<" + min + ".." + max + ">", description, (s, v, e, p, l) -> {
-            int n = parseRanged(v, min, max);
-            if (n < 0) return null;
-            int snapped = DynamicMinimapSetting.snapScale(n, min, max, step);
-            set.accept(s, snapped);
+                                ObjIntConsumer<DynamicMinimapSetting> set) {
+        add(group, name, Arg.NUMBER, "<" + min + ".." + max + ">", description, (settings, value, extra, player, lang) -> {
+            int percent = parseRanged(value, min, max);
+            if (percent < 0) return null;
+            int snapped = DynamicMinimapSetting.snapScale(percent, min, max, step);
+            set.accept(settings, snapped);
             // The full name ("Font Size: Panel Title"): the area is part of what changed.
-            return done(l.format("reply.value", "{setting}: {value}.", "setting", l.get("command." + nodeOf(group, name), description),
-                    "value", l.format("unit.percent", snapped + "%", "value", snapped)));
+            return done(lang.format("reply.value", "{setting}: {value}.", "setting", lang.get("command." + nodeOf(group, name), description),
+                    "value", lang.format("unit.percent", snapped + "%", "value", snapped)));
         });
     }
 
@@ -344,14 +355,14 @@ public class DapperMapCommand extends AbstractPlayerCommand {
     }
 
     /** "Zoom Radius: 96 blocks." in the reply language. */
-    private static String value(Lang l, String group, String name, String description, String value) {
-        return l.format("reply.value", "{setting}: {value}.", "setting", settingName(l, group, name, description), "value", value);
+    private static String value(Lang lang, String group, String name, String description, String value) {
+        return lang.format("reply.value", "{setting}: {value}.", "setting", settingName(lang, group, name, description), "value", value);
     }
 
     /** "Compass Letters on." in the reply language. */
-    private static String toggled(Lang l, String group, String name, String description, boolean on) {
-        return l.format("reply.toggle", "{setting} {state}.", "setting", settingName(l, group, name, description),
-                "state", onOff(on, l));
+    private static String toggled(Lang lang, String group, String name, String description, boolean on) {
+        return lang.format("reply.toggle", "{setting} {state}.", "setting", settingName(lang, group, name, description),
+                "state", onOff(on, lang));
     }
 
 
@@ -423,16 +434,17 @@ public class DapperMapCommand extends AbstractPlayerCommand {
                 || anySubCommandAllowed(this, sender);
     }
 
+    /** Bare /dappermap: shows or hides the player's minimap. */
     protected void execute(@Nonnull CommandContext context, @Nonnull Store<EntityStore> store, @Nonnull Ref<EntityStore> ref, @Nonnull PlayerRef playerRef, @Nonnull World world) {
         // hasPermission lets in players with any sub-command, so the bare toggle checks its own node.
-        Lang l = Lang.of(playerRef);
+        Lang lang = Lang.of(playerRef);
         if (!playerRef.hasPermission(DapperMapPermissions.player(SettingPermissions.TOGGLE))) {
-            context.sendMessage(Message.raw(l.get("reply.toggle_denied",
+            context.sendMessage(Message.raw(lang.get("reply.toggle_denied",
                     "You do not have permission to show or hide DapperMap. Use /dappermap help for your commands.")));
             return;
         }
         boolean enabled = this.sessions.toggle(playerRef, DapperMap.config());
-        context.sendMessage(Message.raw(shownHidden(l, enabled)));
+        context.sendMessage(Message.raw(shownHidden(lang, enabled)));
     }
 
     /** One setting command, for a player's own settings or (admin) the server defaults. */
@@ -440,28 +452,28 @@ public class DapperMapCommand extends AbstractPlayerCommand {
                             Scope scope, Setting setting, String value, String extra) {
         DapperMapConfig config = DapperMap.config();
         Player player = store.getComponent(ref, Player.getComponentType());
-        Lang l = Lang.of(playerRef); // Replies in the player's language; command words stay English.
-        value = value.toLowerCase(java.util.Locale.ROOT);
-        extra = extra.toLowerCase(java.util.Locale.ROOT);
+        Lang lang = Lang.of(playerRef); // Replies in the player's language; command words stay English.
+        value = value.toLowerCase(Locale.ROOT);
+        extra = extra.toLowerCase(Locale.ROOT);
         String prefix = scope == Scope.ADMIN ? "/dappermap admin " : "/dappermap ";
         if (scope == Scope.ADMIN) {
-            if (!requireAdmin(context, playerRef, l)) return;
+            if (!requireAdmin(context, playerRef, lang)) return;
             DynamicMinimapSetting defaults = this.sessions.getAdminDefaults(config).copy();
-            Result result = setting.apply().apply(defaults, value, extra, player, l);
-            if (result == null) { context.sendMessage(Message.raw(usage(l, prefix + setting.path() + " " + setting.values()))); return; }
+            Result result = setting.apply().apply(defaults, value, extra, player, lang);
+            if (result == null) { context.sendMessage(Message.raw(usage(lang, prefix + setting.path() + " " + setting.values()))); return; }
             if (result.changed()) {
                 defaults.normalize();
                 this.sessions.setAdminDefaults(defaults);
             }
-            context.sendMessage(Message.raw(l.format("reply.prefix.admin", "DapperMap admin default {message}", "message", result.message())));
+            context.sendMessage(Message.raw(lang.format("reply.prefix.admin", "DapperMap admin default {message}", "message", result.message())));
             return;
         }
         DynamicMinimapSetting settings = this.sessions.getSettings(playerRef.getUuid(), config);
-        Result result = setting.apply().apply(settings, value, extra, player, l);
-        if (result == null) { context.sendMessage(Message.raw(usage(l, prefix + setting.path() + " " + setting.values()))); return; }
+        Result result = setting.apply().apply(settings, value, extra, player, lang);
+        if (result == null) { context.sendMessage(Message.raw(usage(lang, prefix + setting.path() + " " + setting.values()))); return; }
         if (result.changed()) this.sessions.applySettings(playerRef, settings);
-        context.sendMessage(Message.raw(l.format("reply.prefix", "DapperMap {message}", "message", result.message())
-                + (DapperMapConfig.Limit.bySettingCommand(setting.name()) != null ? limitNote(settings, l) : "")));
+        context.sendMessage(Message.raw(lang.format("reply.prefix", "DapperMap {message}", "message", result.message())
+                + (DapperMapConfig.Limit.bySettingCommand(setting.name()) != null ? limitNote(settings, lang) : "")));
     }
 
     /** General commands (settings, on, off, status, help, reset) for either scope. */
@@ -469,36 +481,36 @@ public class DapperMapCommand extends AbstractPlayerCommand {
                            Scope scope, String command) {
         DapperMapConfig config = DapperMap.config();
         Player player = store.getComponent(ref, Player.getComponentType());
-        Lang l = Lang.of(playerRef);
+        Lang lang = Lang.of(playerRef);
         if (scope == Scope.ADMIN) {
-            if (!requireAdmin(context, playerRef, l)) return;
+            if (!requireAdmin(context, playerRef, lang)) return;
             switch (command) {
                 case "settings" -> openAdminPage(store, ref, playerRef, player, config);
                 case "help" -> {
-                    showHelp(context, "/dappermap admin ", node -> true, l);
-                    context.sendMessage(Message.raw(l.get("reply.admin.help", "Admin defaults take the same settings and values as the player commands.")));
-                    context.sendMessage(Message.raw(l.format("reply.admin.server", "Server: {usage}", "usage",
+                    showHelp(context, "/dappermap admin ", node -> true, lang);
+                    context.sendMessage(Message.raw(lang.get("reply.admin.help", "Admin defaults take the same settings and values as the player commands.")));
+                    context.sendMessage(Message.raw(lang.format("reply.admin.server", "Server: {usage}", "usage",
                             "/dappermap admin limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256>] | /dappermap admin stats | /dappermap admin load-shedding on|off")));
                 }
                 case "status" -> {
                     for (String line : status(this.sessions.getAdminDefaults(config)))
-                        context.sendMessage(Message.raw(l.format("reply.admin.status", "Admin defaults {line}", "line", line)));
-                    context.sendMessage(Message.raw(l.format("reply.admin.server_status",
+                        context.sendMessage(Message.raw(lang.format("reply.admin.status", "Admin defaults {line}", "line", line)));
+                    context.sendMessage(Message.raw(lang.format("reply.admin.server_status",
                             "Server limits: {limits}; terrain colours {colours}; load shedding {shedding}.",
-                            "limits", config.describeLimits(l),
-                            "colours", DapperMapConfig.terrainColoursText(config.getTerrainColours(), l),
-                            "shedding", onOff(config.isLoadShedding(), l))));
+                            "limits", config.describeLimits(lang),
+                            "colours", DapperMapConfig.terrainColoursText(config.getTerrainColours(), lang),
+                            "shedding", onOff(config.isLoadShedding(), lang))));
                 }
                 case "reset" -> {
                     this.sessions.resetAdminDefaults(config);
-                    context.sendMessage(Message.raw(l.get("reply.admin.reset", "DapperMap admin defaults reset to mod defaults.")));
+                    context.sendMessage(Message.raw(lang.get("reply.admin.reset", "DapperMap admin defaults reset to mod defaults.")));
                 }
                 default -> { // on, off
                     DynamicMinimapSetting defaults = this.sessions.getAdminDefaults(config).copy();
                     defaults.enabled = command.equals("on");
                     this.sessions.setAdminDefaults(defaults);
-                    context.sendMessage(Message.raw(l.format("reply.admin.minimap", "DapperMap admin default: minimap {state}.",
-                            "state", onOff(defaults.enabled, l))));
+                    context.sendMessage(Message.raw(lang.format("reply.admin.minimap", "DapperMap admin default: minimap {state}.",
+                            "state", onOff(defaults.enabled, lang))));
                 }
             }
             return;
@@ -506,10 +518,10 @@ public class DapperMapCommand extends AbstractPlayerCommand {
         DynamicMinimapSetting settings = this.sessions.getSettings(playerRef.getUuid(), config);
         switch (command) {
             case "settings" -> player.getPageManager().openCustomPage(ref, store, new DapperMapSettingsPage(playerRef, this.sessions, config));
-            case "help" -> showHelp(context, "/dappermap ", SettingPermissions.forPlayer(playerRef), l);
+            case "help" -> showHelp(context, "/dappermap ", SettingPermissions.forPlayer(playerRef), lang);
             case "status" -> {
                 for (String line : status(settings)) context.sendMessage(Message.raw(line));
-                String note = limitNote(settings, l);
+                String note = limitNote(settings, lang);
                 if (!note.isEmpty()) context.sendMessage(Message.raw(note.trim()));
             }
             case "reset" -> {
@@ -525,31 +537,31 @@ public class DapperMapCommand extends AbstractPlayerCommand {
                     this.sessions.applySettings(playerRef,
                             SettingPermissions.merge(allowed, live, this.sessions.getAdminDefaults(config)));
                 }
-                context.sendMessage(Message.raw(l.get("reply.reset", "DapperMap settings reset to the server defaults.")));
+                context.sendMessage(Message.raw(lang.get("reply.reset", "DapperMap settings reset to the server defaults.")));
             }
             default -> { // on, off
                 settings.enabled = command.equals("on");
                 this.sessions.applySettings(playerRef, settings);
-                context.sendMessage(Message.raw(shownHidden(l, settings.enabled)));
+                context.sendMessage(Message.raw(shownHidden(lang, settings.enabled)));
             }
         }
     }
 
     /** True when the player holds the admin node; otherwise tells them and returns false. */
-    private static boolean requireAdmin(CommandContext context, PlayerRef playerRef, Lang l) {
+    private static boolean requireAdmin(CommandContext context, PlayerRef playerRef, Lang lang) {
         if (playerRef.hasPermission(DapperMapPermissions.ADMIN)) return true;
-        context.sendMessage(Message.raw(l.get("reply.admin.denied", "You do not have permission to manage DapperMap server defaults.")));
+        context.sendMessage(Message.raw(lang.get("reply.admin.denied", "You do not have permission to manage DapperMap server defaults.")));
         return false;
     }
 
     /** "DapperMap shown." / "DapperMap hidden." in the reply language. */
-    private static String shownHidden(Lang l, boolean shown) {
-        return shown ? l.get("reply.shown", "DapperMap shown.") : l.get("reply.hidden", "DapperMap hidden.");
+    private static String shownHidden(Lang lang, boolean shown) {
+        return shown ? lang.get("reply.shown", "DapperMap shown.") : lang.get("reply.hidden", "DapperMap hidden.");
     }
 
     /** "Usage: /dappermap ..." (the command syntax itself stays English). */
-    private static String usage(Lang l, String syntax) {
-        return l.format("reply.usage", "Usage: {usage}", "usage", syntax);
+    private static String usage(Lang lang, String syntax) {
+        return lang.format("reply.usage", "Usage: {usage}", "usage", syntax);
     }
 
     /** Opens the admin settings page; "Save Changes" then closes it (opened by command). */
@@ -564,40 +576,40 @@ public class DapperMapCommand extends AbstractPlayerCommand {
     private void runColours(CommandContext context, Store<EntityStore> store, Ref<EntityStore> ref, PlayerRef playerRef,
                             Scope scope, String arguments) {
         DapperMapConfig config = DapperMap.config();
-        Lang l = Lang.of(playerRef);
-        String args = arguments.trim().toLowerCase(java.util.Locale.ROOT);
+        Lang lang = Lang.of(playerRef);
+        String args = arguments.trim().toLowerCase(Locale.ROOT);
         if (scope == Scope.ADMIN) {
-            if (!requireAdmin(context, playerRef, l)) return;
-            if (args.isEmpty()) { context.sendMessage(Message.raw(coloursUsage(l, "/dappermap admin "))); return; }
+            if (!requireAdmin(context, playerRef, lang)) return;
+            if (args.isEmpty()) { context.sendMessage(Message.raw(coloursUsage(lang, "/dappermap admin "))); return; }
             DynamicMinimapSetting defaults = this.sessions.getAdminDefaults(config).copy();
-            var result = executeColourCommand(defaults, args, node -> true, l); // Admin: every colour.
+            var result = executeColourCommand(defaults, args, node -> true, lang); // Admin: every colour.
             if (result.changed()) this.sessions.setAdminDefaults(defaults);
             context.sendMessage(Message.raw(result.message()));
             return;
         }
         DynamicMinimapSetting settings = this.sessions.getSettings(playerRef.getUuid(), config);
         if (args.isEmpty()) {
-            if (!settings.enabled) { context.sendMessage(Message.raw(l.get("reply.colours.enable", "Enable the minimap before opening Colours."))); return; }
+            if (!settings.enabled) { context.sendMessage(Message.raw(lang.get("reply.colours.enable", "Enable the minimap before opening Colours."))); return; }
             Player player = store.getComponent(ref, Player.getComponentType());
             if (player != null) player.getPageManager().openCustomPage(ref, store, DapperMapSettingsPage.colours(playerRef, this.sessions, config));
             return;
         }
         // Each colour has its own node (colours.<target>); list and the editor need any one of them.
-        var result = executeColourCommand(settings, args, SettingPermissions.forPlayer(playerRef), l);
+        var result = executeColourCommand(settings, args, SettingPermissions.forPlayer(playerRef), lang);
         if (result.changed()) this.sessions.applySettings(playerRef, settings);
         context.sendMessage(Message.raw(result.message()));
     }
 
     /** Admin-only server tools: limit, stats and load-shedding. */
     private void runAdminTool(CommandContext context, PlayerRef playerRef, String tool, String arguments) {
-        Lang l = Lang.of(playerRef);
-        if (!requireAdmin(context, playerRef, l)) return;
+        Lang lang = Lang.of(playerRef);
+        if (!requireAdmin(context, playerRef, lang)) return;
         DapperMapConfig config = DapperMap.config();
         switch (tool) {
-            case "limit" -> context.sendMessage(Message.raw(this.adminLimit(arguments.trim(), l)));
+            case "limit" -> context.sendMessage(Message.raw(this.adminLimit(arguments.trim(), lang)));
             // Stats stay English: a diagnostic report of figures and internal names.
             case "stats" -> { for (String line : DapperMapServerLoad.report(this.sessions, config)) context.sendMessage(Message.raw(line)); }
-            default -> context.sendMessage(Message.raw(this.adminLoadShedding(arguments.trim().toLowerCase(java.util.Locale.ROOT), l)));
+            default -> context.sendMessage(Message.raw(this.adminLoadShedding(arguments.trim().toLowerCase(Locale.ROOT), lang)));
         }
     }
 
@@ -606,8 +618,8 @@ public class DapperMapCommand extends AbstractPlayerCommand {
     // ---------------------------------------------------------------------------------
 
     /** "Colours: /dappermap colours | ..." for {@code prefix} ("/dappermap " or "/dappermap admin "). */
-    private static String coloursUsage(Lang l, String prefix) {
-        return l.get("command.group.colours", "Colours") + ": " + (prefix + "colours | " + prefix + "colours list | "
+    private static String coloursUsage(Lang lang, String prefix) {
+        return lang.get("command.group.colours", "Colours") + ": " + (prefix + "colours | " + prefix + "colours list | "
                 + prefix + "colours <target> <#RRGGBB|R G B> | " + prefix + "colours reset <target|all>");
     }
 
@@ -616,8 +628,8 @@ public class DapperMapCommand extends AbstractPlayerCommand {
      * "/dappermap " or "/dappermap admin "; {@code allowed} tests a player node path (always true
      * for admin help, whose commands are all covered by the admin node).
      */
-    private static void showHelp(CommandContext context, String prefix, java.util.function.Predicate<String> allowed, Lang l) {
-        context.sendMessage(Message.raw(l.get("reply.help.title", "DapperMap commands (/dappermap, /dm, /minimap or /mm):")));
+    private static void showHelp(CommandContext context, String prefix, Predicate<String> allowed, Lang lang) {
+        context.sendMessage(Message.raw(lang.get("reply.help.title", "DapperMap commands (/dappermap, /dm, /minimap or /mm):")));
         if (prefix.equals("/dappermap ")) {
             // General commands, each shown only when its node is granted.
             List<String> general = new ArrayList<>(6);
@@ -631,23 +643,23 @@ public class DapperMapCommand extends AbstractPlayerCommand {
             context.sendMessage(Message.raw("/dappermap admin | /dappermap admin on|off | /dappermap admin status | /dappermap admin reset | /dappermap admin help"));
         }
         for (String group : GROUPS.keySet()) {
-            String line = groupHelp(prefix, group, allowed, l);
+            String line = groupHelp(prefix, group, allowed, lang);
             if (line != null) context.sendMessage(Message.raw(line));
         }
         if (allowed.test(SettingPermissions.POSITION))
-            context.sendMessage(Message.raw(l.get("command.group.position", "Position") + ": " + prefix + "position <x 0..100> <y 0..100>"));
+            context.sendMessage(Message.raw(lang.get("command.group.position", "Position") + ": " + prefix + "position <x 0..100> <y 0..100>"));
         if (SettingPermissions.anyColour(allowed))
-            context.sendMessage(Message.raw(coloursUsage(l, prefix)));
+            context.sendMessage(Message.raw(coloursUsage(lang, prefix)));
     }
 
     /**
-     * "Display: /mm display zoom close|... | size <120..360> | ..." for one group, listing only
+     * "Display: /dappermap display zoom close|... | size <120..360> | ..." for one group, listing only
      * the settings {@code allowed} permits; null when it permits none of them.
      */
-    private static String groupHelp(String prefix, String group, java.util.function.Predicate<String> allowed, Lang l) {
+    private static String groupHelp(String prefix, String group, Predicate<String> allowed, Lang lang) {
         String title = GROUPS.get(group);
         // The group's title ("Display") in the reply language; the command syntax stays English.
-        StringBuilder out = new StringBuilder(l.get("command.group." + group, title.substring(0, title.indexOf(':'))))
+        StringBuilder out = new StringBuilder(lang.get("command.group." + group, title.substring(0, title.indexOf(':'))))
                 .append(": ").append(prefix).append(group).append(' ');
         boolean first = true;
         for (Setting setting : SETTINGS) {
@@ -660,60 +672,60 @@ public class DapperMapCommand extends AbstractPlayerCommand {
     }
 
     /** Every setting, grouped and named exactly as its command takes it. */
-    private static List<String> status(DynamicMinimapSetting s) {
+    private static List<String> status(DynamicMinimapSetting settings) {
         return List.of(
-                "DapperMap: " + onOff(s.enabled) + ", position " + s.hudPositionX + " " + s.hudPositionY,
-                "display: zoom " + s.zoomBlocks + ", size " + s.sizePixels + ", scale " + s.interfaceScalePercent
-                        + ", shape " + DapperMapUtil.nameAt(SHAPE_NAMES, s.shape)
-                        + ", rotation " + DapperMapUtil.nameAt(ROTATION_NAMES, s.rotationMode)
-                        + ", cave-map " + onOff(s.caveMap)
-                        + ", compass-letters " + onOff(s.showCompassLetters) + ", compass-dashes " + onOff(s.showCompassDashes)
-                        + ", cardinal-dashes " + onOff(s.showCardinalDashes)
-                        + ", speed " + s.updateSpeedName() + ", resolution " + s.textureResolution
-                        + ", font-title " + s.fontTitle + ", font-headings " + s.fontHeadings
-                        + ", font-values " + s.fontValues + ", font-compass " + s.fontCompass,
-                "markers: players " + onOff(s.showOtherPlayers) + ", player-style " + (s.playerIcons ? "icons" : "dots")
-                        + ", player-helmets " + onOff(s.playerIconHelmets) + ", creatures " + onOff(s.showEntities)
-                        + ", creature-style " + (s.creatureIcons ? "icons" : "dots")
-                        + ", creature-filter " + (s.hostileCreaturesOnly ? "hostile" : "all")
-                        + ", creature-limit " + s.creatureMarkerLimit + ", height-filter " + onOff(s.limitMobHeight)
-                        + ", height-range " + s.mobVerticalRange + ", dynamic-size " + onOff(s.dynamicCreatureSize)
-                        + ", critters " + DapperMapUtil.nameAt(CRITTER_NAMES, s.critterFilter)
-                        + ", memories " + onOff(s.memoryHints)
-                        + ", death " + onOff(s.showDeathMarker)
-                        + ", size-creatures " + s.markerCreatures + ", size-players " + s.markerPlayers
-                        + ", size-map " + s.markerMap
-                        + ", size-arrow " + s.markerArrow,
-                "info: panel " + onOff(s.infoPanelEnabled) + ", position " + DapperMapUtil.nameAt(PANEL_POSITION_NAMES, s.infoPanelPosition)
-                        + ", alignment " + DapperMapUtil.nameAt(PANEL_ALIGNMENT_NAMES, s.infoPanelTextAlignment)
-                        + ", coordinates " + onOff(s.showCoordinates) + ", bearing " + onOff(s.showCompass)
-                        + ", world-time " + onOff(s.showClock) + ", world-time-format " + (s.clock24Hour ? "24" : "12")
-                        + ", region " + onOff(s.showBiome) + ", local-time " + onOff(s.showLocalTime)
-                        + ", local-timezone " + DapperMapUtil.LocalTimeZones.at(s.localTimeZone).slug()
-                        + ", local-time-format " + (s.localClock24Hour ? "24" : "12"),
-                "integration: worldmap " + onOff(s.showWorldMapMarkers) + ", bettermap " + onOff(s.betterMapEnabled)
-                        + ", bettermap-markers " + onOff(s.betterMapMarkersEnabled));
+                "DapperMap: " + onOff(settings.enabled) + ", position " + settings.hudPositionX + " " + settings.hudPositionY,
+                "display: zoom " + settings.zoomBlocks + ", size " + settings.sizePixels + ", scale " + settings.interfaceScalePercent
+                        + ", shape " + DapperMapUtil.nameAt(SHAPE_NAMES, settings.shape)
+                        + ", rotation " + DapperMapUtil.nameAt(ROTATION_NAMES, settings.rotationMode)
+                        + ", cave-map " + onOff(settings.caveMap)
+                        + ", compass-letters " + onOff(settings.showCompassLetters) + ", compass-dashes " + onOff(settings.showCompassDashes)
+                        + ", cardinal-dashes " + onOff(settings.showCardinalDashes)
+                        + ", speed " + settings.updateSpeedName() + ", resolution " + settings.textureResolution
+                        + ", font-title " + settings.fontTitle + ", font-headings " + settings.fontHeadings
+                        + ", font-values " + settings.fontValues + ", font-compass " + settings.fontCompass,
+                "markers: players " + onOff(settings.showOtherPlayers) + ", player-style " + (settings.playerIcons ? "icons" : "dots")
+                        + ", player-helmets " + onOff(settings.playerIconHelmets) + ", creatures " + onOff(settings.showEntities)
+                        + ", creature-style " + (settings.creatureIcons ? "icons" : "dots")
+                        + ", creature-filter " + (settings.hostileCreaturesOnly ? "hostile" : "all")
+                        + ", creature-limit " + settings.creatureMarkerLimit + ", height-filter " + onOff(settings.limitMobHeight)
+                        + ", height-range " + settings.mobVerticalRange + ", dynamic-size " + onOff(settings.dynamicCreatureSize)
+                        + ", critters " + DapperMapUtil.nameAt(CRITTER_NAMES, settings.critterFilter)
+                        + ", memories " + onOff(settings.memoryHints)
+                        + ", death " + onOff(settings.showDeathMarker)
+                        + ", size-creatures " + settings.markerCreatures + ", size-players " + settings.markerPlayers
+                        + ", size-map " + settings.markerMap
+                        + ", size-arrow " + settings.markerArrow,
+                "info: panel " + onOff(settings.infoPanelEnabled) + ", position " + DapperMapUtil.nameAt(PANEL_POSITION_NAMES, settings.infoPanelPosition)
+                        + ", alignment " + DapperMapUtil.nameAt(PANEL_ALIGNMENT_NAMES, settings.infoPanelTextAlignment)
+                        + ", coordinates " + onOff(settings.showCoordinates) + ", bearing " + onOff(settings.showCompass)
+                        + ", world-time " + onOff(settings.showClock) + ", world-time-format " + (settings.clock24Hour ? "24" : "12")
+                        + ", region " + onOff(settings.showBiome) + ", local-time " + onOff(settings.showLocalTime)
+                        + ", local-timezone " + DapperMapUtil.LocalTimeZones.at(settings.localTimeZone).slug()
+                        + ", local-time-format " + (settings.localClock24Hour ? "24" : "12"),
+                "integration: worldmap " + onOff(settings.showWorldMapMarkers) + ", bettermap " + onOff(settings.betterMapEnabled)
+                        + ", bettermap-markers " + onOff(settings.betterMapMarkersEnabled));
     }
 
     /** " (server limit applies: ...)" when an admin limit holds this player below their own choice. */
-    private static String limitNote(DynamicMinimapSetting settings, Lang l) {
-        String applied = DapperMap.config().describeLimitsApplied(settings, l);
-        return applied.isEmpty() ? "" : " " + l.format("reply.limit_note", "(server limit applies: {limits})", "limits", applied);
+    private static String limitNote(DynamicMinimapSetting settings, Lang lang) {
+        String applied = DapperMap.config().describeLimitsApplied(settings, lang);
+        return applied.isEmpty() ? "" : " " + lang.format("reply.limit_note", "(server limit applies: {limits})", "limits", applied);
     }
 
     /**
-     * {@code /mm admin limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256>]}. Saves the config and
+     * {@code /dappermap admin limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256>]}. Saves the config and
      * re-applies the limits to every live minimap; players' saved settings are kept.
      */
-    private String adminLimit(String arguments, Lang l) {
+    private String adminLimit(String arguments, Lang lang) {
         DapperMapConfig config = DapperMap.config();
-        String usage = usage(l, "/dappermap admin limit speed very-fast|fast|normal|slow|none"
+        String usage = usage(lang, "/dappermap admin limit speed very-fast|fast|normal|slow|none"
                 + " | resolution <256..1024>|none | zoom <16..256>|none | creatures 16|32|64|none"
                 + " | caves on|off | colours off|" + terrainColourValues());
-        if (arguments.isBlank()) return limitsSummary(config, l) + ".";
-        String[] parts = arguments.toLowerCase(java.util.Locale.ROOT).split("\\s+");
+        if (arguments.isBlank()) return limitsSummary(config, lang) + ".";
+        String[] parts = arguments.toLowerCase(Locale.ROOT).split("\\s+");
         if (parts.length != 2) return usage;
-        if (parts[0].equals("colours")) return this.adminTerrainColours(parts[1], usage, l);
+        if (parts[0].equals("colours")) return this.adminTerrainColours(parts[1], usage, lang);
         DapperMapConfig.Limit limit = DapperMapConfig.Limit.byCommand(parts[0]);
         if (limit == null) return usage;
         // "none" lifts the limit (its widest value); anything else must be a value the limit accepts.
@@ -722,14 +734,14 @@ public class DapperMapCommand extends AbstractPlayerCommand {
         config.setLimit(limit, parsed);
         DapperMap.saveConfig();
         this.sessions.refreshLiveSettings(); // Applies on each minimap's next tick.
-        return limitsSummary(config, l) + " " + l.format("reply.limits.players", "({count} player(s) currently limited).",
+        return limitsSummary(config, lang) + " " + lang.format("reply.limits.players", "({count} player(s) currently limited).",
                 "count", this.sessions.limitedPlayerCount());
     }
 
     /** "DapperMap server limits: ...; terrain colours off" for the limit command's replies. */
-    private static String limitsSummary(DapperMapConfig config, Lang l) {
-        return l.format("reply.limits.summary", "DapperMap server limits: {limits}; terrain colours {colours}",
-                "limits", config.describeLimits(l), "colours", DapperMapConfig.terrainColoursText(config.getTerrainColours(), l));
+    private static String limitsSummary(DapperMapConfig config, Lang lang) {
+        return lang.format("reply.limits.summary", "DapperMap server limits: {limits}; terrain colours {colours}",
+                "limits", config.describeLimits(lang), "colours", DapperMapConfig.terrainColoursText(config.getTerrainColours(), lang));
     }
 
     /** "32|64|96|128|192|256": the colour counts the command and the admin page offer. */
@@ -744,10 +756,10 @@ public class DapperMapCommand extends AbstractPlayerCommand {
     }
 
     /**
-     * {@code /mm admin limit colours off|32..256}: the server-wide terrain colour reduction. Saves
+     * {@code /dappermap admin limit colours off|32..256}: the server-wide terrain colour reduction. Saves
      * the config and redraws every live minimap's terrain with the new setting.
      */
-    private String adminTerrainColours(String value, String usage, Lang l) {
+    private String adminTerrainColours(String value, String usage, Lang lang) {
         int colours = -1;
         if (value.equals("off")) colours = 0;
         else for (int choice : DapperMapConfig.TERRAIN_COLOUR_CHOICES) if (choice > 0 && Integer.toString(choice).equals(value)) colours = choice;
@@ -757,27 +769,27 @@ public class DapperMapCommand extends AbstractPlayerCommand {
             DapperMap.applyTerrainColours(colours);
             this.sessions.redrawAllTerrain();
         }
-        return limitsSummary(config, l) + ".";
+        return limitsSummary(config, lang) + ".";
     }
 
-    /** {@code /mm admin load-shedding on|off}; no value shows the current state. */
-    private String adminLoadShedding(String value, Lang l) {
+    /** {@code /dappermap admin load-shedding on|off}; no value shows the current state. */
+    private String adminLoadShedding(String value, Lang lang) {
         DapperMapConfig config = DapperMap.config();
         Boolean enabled = parseOnOff(value);
         if (enabled == null) {
-            if (!value.isEmpty()) return usage(l, "/dappermap admin load-shedding on|off");
-            String state = onOff(config.isLoadShedding(), l);
+            if (!value.isEmpty()) return usage(lang, "/dappermap admin load-shedding on|off");
+            String state = onOff(config.isLoadShedding(), lang);
             return (DapperMapServerLoad.sheddingLevel() > 0
-                    ? l.format("reply.shedding.active", "DapperMap load shedding is {state} and currently active.", "state", state)
-                    : l.format("reply.shedding.state", "DapperMap load shedding is {state}.", "state", state))
-                    + " " + l.get("reply.shedding.thresholds",
+                    ? lang.format("reply.shedding.active", "DapperMap load shedding is {state} and currently active.", "state", state)
+                    : lang.format("reply.shedding.state", "DapperMap load shedding is {state}.", "state", state))
+                    + " " + lang.get("reply.shedding.thresholds",
                     "Thresholds are set in dappermap_minimap.json (LoadSheddingRejectionsPerMinute, LoadSheddingPlayers).");
         }
         config.setLoadShedding(enabled);
         DapperMap.saveConfig();
         return enabled
-                ? l.get("reply.shedding.on", "DapperMap load shedding on (live minimaps step down one update speed while the server is busy).")
-                : l.get("reply.shedding.off", "DapperMap load shedding off.");
+                ? lang.get("reply.shedding.on", "DapperMap load shedding on (live minimaps step down one update speed while the server is busy).")
+                : lang.get("reply.shedding.off", "DapperMap load shedding off.");
     }
 
     /**
@@ -786,15 +798,15 @@ public class DapperMapCommand extends AbstractPlayerCommand {
      * changed, and {@code reset all} resets only the colours that may be changed.
      */
     private static Result executeColourCommand(DynamicMinimapSetting settings, String arguments,
-                                               java.util.function.Predicate<String> allowed, Lang l) {
+                                               Predicate<String> allowed, Lang lang) {
         String[] parts = arguments.trim().split("\\s+", 2);
         String target = parts[0];
 
         if (target.equals("list")) {
             // Locked colours are still listed (read-only), marked so the player knows why a change fails.
-            String locked = " " + l.get("reply.colours.locked_tag", "[locked]");
-            return new Result(false, l.get("reply.colours.list", "DapperMap colours:") + "\n" + Arrays.stream(Key.values())
-                    .map(key -> key.id + " " + settings.colours.hex(key) + " (" + colourEntry(l, key) + ")"
+            String locked = " " + lang.get("reply.colours.locked_tag", "[locked]");
+            return new Result(false, lang.get("reply.colours.list", "DapperMap colours:") + "\n" + Arrays.stream(Key.values())
+                    .map(key -> key.id + " " + settings.colours.hex(key) + " (" + key.entry(lang) + ")"
                             + (allowed.test(SettingPermissions.forColour(key)) ? "" : locked))
                     .collect(Collectors.joining("\n")));
         }
@@ -802,67 +814,50 @@ public class DapperMapCommand extends AbstractPlayerCommand {
         if (target.equals("reset")) {
             String name = parts.length > 1 ? parts[1].trim() : "";
             if (name.equals("all")) {
-                int kept = 0;
-                DynamicMinimapColours colours = settings.colours;
-                for (Key key : Key.values()) {
-                    if (allowed.test(SettingPermissions.forColour(key))) colours = colours.reset(key);
-                    else kept++;
-                }
-                settings.colours = colours;
-                return new Result(true, kept == 0 ? l.get("reply.colours.reset_all", "DapperMap colours reset to defaults.")
-                        : l.format("reply.colours.reset_some",
+                settings.colours = SettingPermissions.resetColours(allowed, settings.colours);
+                long kept = Arrays.stream(Key.values()).filter(key -> !allowed.test(SettingPermissions.forColour(key))).count();
+                return new Result(true, kept == 0 ? lang.get("reply.colours.reset_all", "DapperMap colours reset to defaults.")
+                        : lang.format("reply.colours.reset_some",
                         "DapperMap colours you may change were reset to defaults ({count} locked colour(s) kept).", "count", kept));
             }
             Key key = Key.find(name);
             if (key == null) {
-                return new Result(false, usage(l, "/dappermap colours reset <target|all>.") + " "
-                        + l.get("reply.colours.targets", "Use /dappermap colours list for targets."));
+                return new Result(false, usage(lang, "/dappermap colours reset <target|all>.") + " "
+                        + lang.get("reply.colours.targets", "Use /dappermap colours list for targets."));
             }
-            if (!allowed.test(SettingPermissions.forColour(key))) return lockedColour(key, l);
+            if (!allowed.test(SettingPermissions.forColour(key))) return lockedColour(key, lang);
             settings.colours = settings.colours.reset(key);
-            return new Result(true, colourSet(l, key, settings));
+            return new Result(true, colourSet(lang, key, settings));
         }
 
         Key key = Key.find(target);
         if (key == null || parts.length != 2) {
-            return new Result(false, usage(l, "/dappermap colours <target> <#RRGGBB|R G B>.") + " "
-                    + l.get("reply.colours.targets", "Use /dappermap colours list for targets."));
+            return new Result(false, usage(lang, "/dappermap colours <target> <#RRGGBB|R G B>.") + " "
+                    + lang.get("reply.colours.targets", "Use /dappermap colours list for targets."));
         }
-        if (!allowed.test(SettingPermissions.forColour(key))) return lockedColour(key, l);
+        if (!allowed.test(SettingPermissions.forColour(key))) return lockedColour(key, lang);
         try {
             int rgb = DynamicMinimapColours.parse(parts[1]);
             settings.colours = settings.colours.with(key, rgb);
-            return new Result(true, colourSet(l, key, settings));
+            return new Result(true, colourSet(lang, key, settings));
         } catch (IllegalArgumentException e) {
-            return new Result(false, colourError(l, e.getMessage()));
+            return new Result(false, colourError(lang, e.getMessage()));
         }
     }
 
     /** The reply for a colour the player has no permission to change. */
-    private static Result lockedColour(Key key, Lang l) {
-        return new Result(false, l.format("reply.colours.locked", "You do not have permission to change the {name} colour.",
-                "name", colourName(l, key)));
+    private static Result lockedColour(Key key, Lang lang) {
+        return new Result(false, lang.format("reply.colours.locked", "You do not have permission to change the {name} colour.",
+                "name", key.name(lang)));
     }
 
     /** "Map Edge: #FF0000." in the reply language. */
-    private static String colourSet(Lang l, Key key, DynamicMinimapSetting settings) {
-        return l.format("reply.value", "{setting}: {value}.", "setting", colourName(l, key), "value", settings.colours.hex(key));
-    }
-
-    /** A colour's name in the reply language (the settings page's key "colour.<id>"). */
-    private static String colourName(Lang l, Key key) {
-        return l.get("colour." + key.id, key.label);
-    }
-
-    /** "Frame / Map Edge", as the settings page's colour dropdown shows it. */
-    private static String colourEntry(Lang l, Key key) {
-        String group = key.group.toLowerCase(java.util.Locale.ROOT).replace(' ', '_');
-        return l.format("colours.entry", "{group} / {name}", "group", l.get("colours.group." + group, key.group),
-                "name", colourName(l, key));
+    private static String colourSet(Lang lang, Key key, DynamicMinimapSetting settings) {
+        return lang.format("reply.value", "{setting}: {value}.", "setting", key.name(lang), "value", settings.colours.hex(key));
     }
 
     /** DynamicMinimapColours.parse's English error, in the reply language. */
-    private static String colourError(Lang l, String english) {
+    private static String colourError(Lang lang, String english) {
         String key = switch (english == null ? "" : english) {
             case "Missing colour" -> "reply.colour.missing";
             case "Use #RRGGBB or R G B (0..255)" -> "reply.colour.format";
@@ -870,7 +865,7 @@ public class DapperMapCommand extends AbstractPlayerCommand {
             case "Invalid RGB colour" -> "reply.colour.invalid";
             default -> null;
         };
-        return key == null ? english : l.get(key, english);
+        return key == null ? english : lang.get(key, english);
     }
 
     /** An integer in [min, max], or -1 for anything else. */
@@ -920,7 +915,7 @@ public class DapperMapCommand extends AbstractPlayerCommand {
     // ---------------------------------------------------------------------------------
 
     /** Player node checks for a command sender (the page and commands share SettingPermissions' table). */
-    private static java.util.function.Predicate<String> allowedFor(CommandSender sender) {
+    private static Predicate<String> allowedFor(CommandSender sender) {
         return path -> path == null || sender.hasPermission(DapperMapPermissions.player(path));
     }
 
@@ -954,6 +949,7 @@ public class DapperMapCommand extends AbstractPlayerCommand {
         private final RequiredArg<Integer> first;
         private final RequiredArg<Integer> second;
 
+        /** One setting's command, built from its row in the SETTINGS table. */
         SettingCommand(Setting setting, DapperMapCommand root, Scope scope) {
             // Player node: dappermap.command.<group>.<name>, e.g. command.display.zoom.
             // Description: key "command.<node>.desc", translated by each player's game.
@@ -970,10 +966,10 @@ public class DapperMapCommand extends AbstractPlayerCommand {
                         .filter(value -> !value.startsWith("<")).toArray(String[]::new);
                 // Local Time Region also suggests every region name.
                 String[] suggestions = !setting.values().startsWith("<region>") ? named
-                        : java.util.stream.Stream.concat(Arrays.stream(named), Arrays.stream(DapperMapUtil.LocalTimeZones.slugs()))
+                        : Stream.concat(Arrays.stream(named), Arrays.stream(DapperMapUtil.LocalTimeZones.slugs()))
                         .toArray(String[]::new);
                 this.word.suggest((sender, entered, count, result) -> {
-                    String prefix = entered.toLowerCase(java.util.Locale.ROOT);
+                    String prefix = entered.toLowerCase(Locale.ROOT);
                     for (String value : suggestions) if (value.startsWith(prefix)) result.suggest(value);
                 });
             }

@@ -2,9 +2,11 @@ package dev.scyphoz.dappermap.service;
 
 import dev.scyphoz.dappermap.DapperMap;
 import dev.scyphoz.dappermap.config.DapperMapConfig;
-import dev.scyphoz.dappermap.dynamic.DynamicCreatureIcons;
 import dev.scyphoz.dappermap.dynamic.DynamicAssetPublisher;
+import dev.scyphoz.dappermap.dynamic.DynamicCreatureIcons;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapSession;
+import dev.scyphoz.dappermap.util.DapperMapUtil;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -101,6 +103,7 @@ public final class DapperMapServerLoad {
                 DapperMapServerLoad::tickSafe, 1L, 1L, TimeUnit.SECONDS);
     }
 
+    /** Stops measuring (plugin shutdown) and lifts any load shedding. */
     public static synchronized void stop() {
         if (ticker != null) ticker.cancel(false);
         ticker = null;
@@ -108,7 +111,7 @@ public final class DapperMapServerLoad {
     }
 
     private static void tickSafe() {
-        try { tick(); } catch (RuntimeException failure) { dev.scyphoz.dappermap.util.DapperMapUtil.logFailure("load sampler", failure); }
+        try { tick(); } catch (RuntimeException failure) { DapperMapUtil.logFailure("load sampler", failure); }
     }
 
     /** Folds the counters into this second's slot and updates the load-shedding level. */
@@ -143,7 +146,7 @@ public final class DapperMapServerLoad {
         if (level != sheddingLevel) {
             sheddingLevel = level;
             sheddingReason = reason;
-            dev.scyphoz.dappermap.util.DapperMapUtil.logInfo(level > 0
+            DapperMapUtil.logInfo(level > 0
                     ? "DapperMap: load shedding on (" + reason + "); live minimaps run one update speed slower."
                     : "DapperMap: load shedding off; live minimaps back to their own update speed.");
             if (manager != null) manager.refreshLiveSettings();
@@ -157,6 +160,7 @@ public final class DapperMapServerLoad {
         return total;
     }
 
+    /** The largest value, or 0. */
     private static long max(long[] values) {
         long best = 0;
         for (long value : values) best = Math.max(best, value);
@@ -190,7 +194,7 @@ public final class DapperMapServerLoad {
         lines.add(String.format(Locale.ROOT, "Render pool: %d jobs, avg %.1f ms, peak %.1f ms, %d refused; now %d running, %d queued (%d threads)",
                 jobs, jobs == 0 ? 0.0 : nanos / 1e6 / jobs, peak / 1e6, rejected, pool[0], pool[1], pool[2]));
         lines.add(String.format(Locale.ROOT, "Images sent: %d (%.1f KB/min across all players, PNG level %d)",
-                assets, bytes / 1024.0 * 60.0 / seconds, dev.scyphoz.dappermap.util.DapperMapUtil.pngCompression()));
+                assets, bytes / 1024.0 * 60.0 / seconds, DapperMapUtil.pngCompression()));
         // Encoded (not sent): images the client already has are not sent again.
         lines.add(String.format(Locale.ROOT, "Terrain images: %d encoded (%d exact palette, %d colour-reduced, %d full colour), avg %.1f KB",
                 terrain, terrainPalette, terrainReduced, terrain - terrainPalette - terrainReduced,
@@ -207,7 +211,7 @@ public final class DapperMapServerLoad {
                     + (config.getLoadSheddingPlayers() > 0 ? " or > " + config.getLoadSheddingPlayers() + " minimaps" : "") + "]");
         }
         lines.add("Caches: " + DynamicCreatureIcons.cacheSummary() + ", delivered-image records " + DynamicAssetPublisher.deliveredEntries());
-        long failures = dev.scyphoz.dappermap.util.DapperMapUtil.failureCount();
+        long failures = DapperMapUtil.failureCount();
         if (failures > 0) lines.add("Errors caught since start: " + failures + " (details in the server log)");
         return lines;
     }

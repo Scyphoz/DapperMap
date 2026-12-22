@@ -3,8 +3,15 @@ package dev.scyphoz.dappermap.config;
 import com.hypixel.hytale.codec.Codec;
 import com.hypixel.hytale.codec.KeyedCodec;
 import com.hypixel.hytale.codec.builder.BuilderCodec;
+import dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting;
 import dev.scyphoz.dappermap.util.DapperMapUtil;
+
+import java.util.Arrays;
+import java.util.Locale;
+import java.util.function.ObjIntConsumer;
+import java.util.function.ToIntFunction;
+
 import static dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting.RESOLUTION_MAX;
 import static dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting.RESOLUTION_MIN;
 import static dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting.SPEED_FASTEST;
@@ -12,8 +19,6 @@ import static dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting.SPEED_SLOWEST;
 import static dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting.ZOOM_MAX;
 import static dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting.ZOOM_MIN;
 import static dev.scyphoz.dappermap.util.DapperMapUtil.clamp;
-import java.util.function.ObjIntConsumer;
-import java.util.function.ToIntFunction;
 
 /**
  * Server-wide values persisted by Hytale's codec-backed plugin configuration
@@ -77,6 +82,7 @@ public class DapperMapConfig {
         private final ObjIntConsumer<DynamicMinimapSetting> setter;
         private static final Limit[] ALL = values();
 
+        /** One limit: where it is stored, its names, its range and the player setting it applies to. */
         Limit(String configKey, String command, String settingCommand, String pageRow, String appliedLabel,
               String statusLabel, String unit, int min, int max, int noLimit, boolean minimum,
               ToIntFunction<DynamicMinimapSetting> getter, ObjIntConsumer<DynamicMinimapSetting> setter) {
@@ -113,7 +119,7 @@ public class DapperMapConfig {
         }
 
         /** {@link #text} in a player's language: speed by its page name, sizes with a translated unit. */
-        public String text(int value, dev.scyphoz.dappermap.util.DapperMapUtil.Lang lang) {
+        public String text(int value, DapperMapUtil.Lang lang) {
             return switch (this) {
                 case SPEED -> lang.get("choice.speed." + this.clamp(value), SPEED_LABELS[this.clamp(value)]);
                 case RESOLUTION -> lang.format("unit.px", value + this.unit, "value", value);
@@ -179,11 +185,11 @@ public class DapperMapConfig {
     private int creatureIconDiskCacheMb = 16;
 
     /** PNG deflate level for generated images: higher = less data sent, more render CPU. */
-    private int pngCompressionLevel = dev.scyphoz.dappermap.util.DapperMapUtil.DEFAULT_PNG_COMPRESSION;
+    private int pngCompressionLevel = DapperMapUtil.DEFAULT_PNG_COMPRESSION;
     /** Colours kept in full-colour terrain images (32..256); 0 (the default) sends full colour. */
     private int terrainColours = 0;
-    /** Cave Map: blocks a player's head must be below Hytale's surface height before the cave view starts. */
-    private int caveMapDepth = dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer.DEFAULT_CAVE_DEPTH;
+    /** Cave Map: blocks a player's head must be below the ground around them before the cave view starts. */
+    private int caveMapDepth = DynamicCaveRenderer.DEFAULT_CAVE_DEPTH;
 
     /** Terrain colour reduction choices for the admin page and {@code admin limit colours} (0 = off). */
     public static final int[] TERRAIN_COLOUR_CHOICES = {0, 32, 64, 96, 128, 192, 256};
@@ -267,7 +273,7 @@ public class DapperMapConfig {
     }
 
     /** {@link #describeLimitsApplied(DynamicMinimapSetting)} in a player's language. */
-    public String describeLimitsApplied(DynamicMinimapSetting settings, dev.scyphoz.dappermap.util.DapperMapUtil.Lang lang) {
+    public String describeLimitsApplied(DynamicMinimapSetting settings, DapperMapUtil.Lang lang) {
         StringBuilder out = new StringBuilder();
         for (Limit limit : Limit.ALL) {
             int value = this.limit(limit);
@@ -278,7 +284,7 @@ public class DapperMapConfig {
     }
 
     /** {@link #describeLimits()} in a player's language ("none" when no limit is set). */
-    public String describeLimits(dev.scyphoz.dappermap.util.DapperMapUtil.Lang lang) {
+    public String describeLimits(DapperMapUtil.Lang lang) {
         if (!this.hasLimits()) return lang.get("reply.none", "none");
         StringBuilder out = new StringBuilder();
         for (Limit limit : Limit.ALL)
@@ -287,11 +293,11 @@ public class DapperMapConfig {
     }
 
     /** {@link #terrainColoursText(int)} in a player's language. */
-    public static String terrainColoursText(int colours, dev.scyphoz.dappermap.util.DapperMapUtil.Lang lang) {
+    public static String terrainColoursText(int colours, DapperMapUtil.Lang lang) {
         return colours <= 0 ? lang.get("reply.off", "off") : lang.format("terrain.colours", colours + " colours", "value", colours);
     }
 
-    /** All four limits for status and help output. */
+    /** Every limit, for status and help output. */
     public String describeLimits() {
         StringBuilder out = new StringBuilder();
         for (Limit limit : Limit.ALL) append(out, limit.statusLabel + " " + limit.text(this.limit(limit)));
@@ -310,8 +316,8 @@ public class DapperMapConfig {
     public long getCreatureIconDiskCacheBytes() { return clamp(this.creatureIconDiskCacheMb, 1, 512) * 1024L * 1024L; }
     public int getPngCompressionLevel() { return clamp(this.pngCompressionLevel, 1, 9); }
     public int getTerrainColours() { return normaliseTerrainColours(this.terrainColours); }
-    /** Cave Map start depth in blocks below Hytale's surface height (4..64). */
-    public int getCaveMapDepth() { return clamp(this.caveMapDepth, dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer.MIN_CAVE_DEPTH, dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer.MAX_CAVE_DEPTH); }
+    /** Cave Map start depth in blocks below the ground around the player (4..64). */
+    public int getCaveMapDepth() { return clamp(this.caveMapDepth, DynamicCaveRenderer.MIN_CAVE_DEPTH, DynamicCaveRenderer.MAX_CAVE_DEPTH); }
     /** Sets the terrain colour reduction (0 = off, else 32..256); callers save the config and update the renderer. */
     public void setTerrainColours(int colours) { this.terrainColours = normaliseTerrainColours(colours); }
     /** 0 (off) or 32..256. */
@@ -437,8 +443,9 @@ public class DapperMapConfig {
     /** Speed name (or 0-3) to index; unknown values mean no limit. */
     public static int speedIndex(String value) {
         if (value == null) return 0;
-        String name = value.trim().toLowerCase(java.util.Locale.ROOT);
-        for (int i = 0; i < SPEED_NAMES.length; i++) if (SPEED_NAMES[i].equals(name)) return i;
+        String name = value.trim().toLowerCase(Locale.ROOT);
+        int known = Arrays.asList(SPEED_NAMES).indexOf(name);
+        if (known >= 0) return known;
         return switch (name) {
             case "veryfast", "vf", "none", "off" -> 0;
             case "medium" -> 2;

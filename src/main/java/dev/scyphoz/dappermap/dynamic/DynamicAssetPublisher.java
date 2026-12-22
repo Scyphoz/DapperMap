@@ -1,5 +1,6 @@
 package dev.scyphoz.dappermap.dynamic;
 
+import com.hypixel.hytale.protocol.Asset;
 import com.hypixel.hytale.protocol.packets.setup.AssetFinalize;
 import com.hypixel.hytale.protocol.packets.setup.AssetInitialize;
 import com.hypixel.hytale.protocol.packets.setup.AssetPart;
@@ -9,11 +10,16 @@ import com.hypixel.hytale.server.core.io.PacketHandler;
 import com.hypixel.hytale.server.core.universe.PlayerRef;
 import dev.scyphoz.dappermap.service.DapperMapServerLoad;
 import dev.scyphoz.dappermap.util.DapperMapUtil;
-import java.util.Map;
+
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.regex.Pattern;
 
 /** Sends generated PNG assets to a player's client and avoids retransmitting identical bytes. */
 public final class DynamicAssetPublisher {
@@ -23,7 +29,7 @@ public final class DynamicAssetPublisher {
      * the cache that owns the array drops it.
      */
     private static final Map<byte[], String> SHARED_HASHES =
-            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+            Collections.synchronizedMap(new WeakHashMap<>());
     private static final int PART_SIZE = 2621440;
     /**
      * Paths (and content hashes) already sent, per player and tied to the connection they were
@@ -153,7 +159,7 @@ public final class DynamicAssetPublisher {
             // Hytale's asset protocol: initialise, the bytes in parts, finalise.
             // Protocol Asset built directly (hash, name): no CommonAsset subclass, so no per-image
             // WeakReference/CompletableFuture/SoftReference and no CommonAsset abstract methods to track.
-            AssetInitialize initialise = new AssetInitialize(new com.hypixel.hytale.protocol.Asset(hash, path), data.length);
+            AssetInitialize initialise = new AssetInitialize(new Asset(hash, path), data.length);
             packetHandler.writeNoCache(initialise);
             for (byte[] part : splitBytes(data, PART_SIZE)) packetHandler.writeNoCache(new AssetPart(part));
             packetHandler.writeNoCache(new AssetFinalize());
@@ -172,13 +178,14 @@ public final class DynamicAssetPublisher {
         }
     }
 
+    /** Cuts an image into parts of at most {@code partSize} bytes, as Hytale's asset packets need. */
     private static byte[][] splitBytes(byte[] data, int partSize) {
         if (data.length <= partSize) return new byte[][]{data};
         int count = (data.length + partSize - 1) / partSize; // At least 2 here.
         byte[][] parts = new byte[count][];
         for (int i = 0; i < count; ++i) {
             int start = i * partSize;
-            parts[i] = java.util.Arrays.copyOfRange(data, start, Math.min(start + partSize, data.length));
+            parts[i] = Arrays.copyOfRange(data, start, Math.min(start + partSize, data.length));
         }
         return parts;
     }
@@ -190,7 +197,7 @@ public final class DynamicAssetPublisher {
         private final boolean slotted;
         ImagePublicationCache() { this(true); }
         ImagePublicationCache(boolean slotted) { this.slotted = slotted; }
-        private static final java.util.regex.Pattern SLOT = java.util.regex.Pattern.compile("(.*?)([0-9]+)(\\.png)$");
+        private static final Pattern SLOT = Pattern.compile("(.*?)([0-9]+)(\\.png)$");
         private final Map<String, String> hashesByPath = new LinkedHashMap<>();
 
         /**
@@ -223,6 +230,7 @@ public final class DynamicAssetPublisher {
             resendNext = true;
         }
 
+        /** The path the client already holds this content under, or null. */
         private String pathFor(String hash) {
             for (var entry : hashesByPath.entrySet())
                 if (entry.getValue().equals(hash)) return entry.getKey();
@@ -235,12 +243,18 @@ public final class DynamicAssetPublisher {
          */
         void shown(String path) { activePath = path; }
 
+        /** Records what a path now holds, for the 16 most recent paths. */
         private void remember(String path, String hash) {
             hashesByPath.remove(path); // Replacing a slot invalidates its previous content.
             hashesByPath.put(path, hash);
             if (hashesByPath.size() > 16) hashesByPath.remove(hashesByPath.keySet().iterator().next());
         }
 
+        /**
+         * A path that is not the one the client is showing now. An image must not be replaced under
+         * the path on screen, so a clash moves on to the next of the 16 numbered names (or to the
+         * "-b" twin).
+         */
         private String nonActivePath(String candidate) {
             if (!candidate.equals(activePath)) return candidate;
             // Unslotted names alternate with a "-b" twin, so renumbering never lands on another heading.

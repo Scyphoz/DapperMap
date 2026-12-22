@@ -4,14 +4,17 @@ import com.hypixel.hytale.assetstore.event.LoadedAssetsEvent;
 import com.hypixel.hytale.assetstore.map.BlockTypeAssetMap;
 import com.hypixel.hytale.assetstore.map.IndexedLookupTableAssetMap;
 import com.hypixel.hytale.component.Ref;
+import com.hypixel.hytale.server.core.HytaleServer;
 import com.hypixel.hytale.server.core.asset.type.blocktype.config.BlockType;
 import com.hypixel.hytale.server.core.asset.type.fluid.Fluid;
 import com.hypixel.hytale.server.core.event.events.player.PlayerConnectEvent;
 import com.hypixel.hytale.server.core.event.events.player.PlayerDisconnectEvent;
 import com.hypixel.hytale.server.core.event.events.player.PlayerReadyEvent;
+import com.hypixel.hytale.server.core.event.events.player.RemovedPlayerFromWorldEvent;
 import com.hypixel.hytale.server.core.plugin.JavaPlugin;
 import com.hypixel.hytale.server.core.plugin.JavaPluginInit;
 import com.hypixel.hytale.server.core.universe.PlayerRef;
+import com.hypixel.hytale.server.core.universe.Universe;
 import com.hypixel.hytale.server.core.universe.world.events.RemoveWorldEvent;
 import com.hypixel.hytale.server.core.universe.world.storage.EntityStore;
 import com.hypixel.hytale.server.core.util.Config;
@@ -27,9 +30,9 @@ import dev.scyphoz.dappermap.permissions.DapperMapPermissions;
 import dev.scyphoz.dappermap.service.DapperMapServerLoad;
 import dev.scyphoz.dappermap.service.DapperMapSessionManager;
 import dev.scyphoz.dappermap.util.DapperMapUtil;
+
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-
 import javax.annotation.Nonnull;
 
 /**
@@ -87,7 +90,7 @@ public class DapperMap extends JavaPlugin {
         // Leaving a world (world change, instance, portal): hide the old world's minimap while the
         // client shows the transition; the next world's HUD build brings it back.
         this.getEventRegistry().registerGlobal(
-                com.hypixel.hytale.server.core.event.events.player.RemovedPlayerFromWorldEvent.class, event -> {
+                RemovedPlayerFromWorldEvent.class, event -> {
                     try {
                         var holder = event.getHolder();
                         this.sessions.onLeaveWorld(holder == null ? null : holder.getComponent(PlayerRef.getComponentType()));
@@ -98,7 +101,7 @@ public class DapperMap extends JavaPlugin {
                 event -> this.sessions.onConnect(event.getPlayerRef()));
     }
 
-    /** PlayerReady: show (or resync) the minimap for this player. Previously PlayerReadyListener. */
+    /** PlayerReady: show (or resync) the minimap for this player. */
     private void onPlayerReady(PlayerReadyEvent event) {
         Ref<EntityStore> ref = event.getPlayerRef();
         PlayerRef playerRef = ref.getStore().getComponent(ref, PlayerRef.getComponentType());
@@ -113,7 +116,7 @@ public class DapperMap extends JavaPlugin {
     @Override
     protected void start() {
         DapperMapConfig current = config.get();
-        var universe = com.hypixel.hytale.server.core.universe.Universe.get();
+        var universe = Universe.get();
         if (universe == null) return; // Not up yet (normal boot): PlayerReadyEvent starts each minimap.
         for (PlayerRef online : universe.getPlayers()) {
             try { this.sessions.showIfEnabledByDefault(online, current); }
@@ -127,17 +130,13 @@ public class DapperMap extends JavaPlugin {
         // Plugin unloaded or reloaded while the server keeps running: take the frozen minimap off
         // players' screens. On server shutdown the clients disconnect anyway, so nothing is sent.
         boolean serverStopping;
-        try { serverStopping = com.hypixel.hytale.server.core.HytaleServer.get().isShuttingDown(); }
+        try { serverStopping = HytaleServer.get().isShuttingDown(); }
         catch (RuntimeException failure) { serverStopping = true; }
         this.sessions.stopAll(!serverStopping);
         // Stops the thread that runs blocking world-map providers (spawn) off the world thread.
         NativeWorldMapIntegration.shutdown();
         DynamicMinimapSession.shutdownRendering();
         DynamicCaveRenderer.clear(); // Cave Map images and colours, once no new render can start.
-    }
-
-    public static Config<DapperMapConfig> getConfig() {
-        return config;
     }
 
     /** The current server config, or null before the plugin is constructed. */
@@ -154,11 +153,6 @@ public class DapperMap extends JavaPlugin {
     private static boolean saveAgain;
 
     /**
-     * Writes dappermap_minimap.json after an admin changes limits or load shedding in game.
-     * Single-flight: two saves never write the shared temp file at once. Requests made while
-     * one runs coalesce into exactly one more save, which writes the newest values.
-     */
-    /**
      * Sets the server-wide terrain colour reduction (0 = off, else 32..256): stores it in the
      * config, applies it to new terrain renders and saves the config file. Callers redraw
      * live minimaps if the change should show straight away.
@@ -171,6 +165,11 @@ public class DapperMap extends JavaPlugin {
         saveConfig();
     }
 
+    /**
+     * Writes dappermap_minimap.json after an admin changes limits or load shedding in game.
+     * Single-flight: two saves never write the shared temp file at once. Requests made while one
+     * runs coalesce into exactly one more save, which writes the newest values.
+     */
     public static void saveConfig() {
         Config<DapperMapConfig> current = config;
         if (current == null) return;

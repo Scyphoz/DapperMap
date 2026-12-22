@@ -2,10 +2,12 @@ package dev.scyphoz.dappermap.permissions;
 
 import com.hypixel.hytale.server.core.universe.PlayerRef;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapColours;
-import dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting.Field;
+import dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting;
+
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -58,7 +60,7 @@ public final class SettingPermissions {
     private static final Set<String> ALL_PATHS;
     /** Colour key -> its node path, built once (avoids string building per check). */
     private static final Map<DynamicMinimapColours.Key, String> COLOUR_NODES =
-            new java.util.EnumMap<>(DynamicMinimapColours.Key.class);
+            new EnumMap<>(DynamicMinimapColours.Key.class);
 
     static {
         // Root-level: the Minimap switch (/dappermap, on, off).
@@ -121,7 +123,7 @@ public final class SettingPermissions {
         for (DynamicMinimapColours.Key key : DynamicMinimapColours.Key.values()) {
             String path = COLOURS + "." + key.id;
             COLOUR_NODES.put(key, path);
-            SETTING_NODES.add(new Node(path, null, (t, s) -> t.colours = t.colours.with(key, s.colours.rgb(key))));
+            SETTING_NODES.add(new Node(path, null, (target, source) -> target.colours = target.colours.with(key, source.colours.rgb(key))));
         }
         Set<String> all = new LinkedHashSet<>();
         for (Node node : SETTING_NODES) all.add(node.path());
@@ -131,7 +133,7 @@ public final class SettingPermissions {
 
     /** A setting node that copies the given settings fields (one, or both position axes). */
     private static void node(String path, String rowId, Field... fields) {
-        Copier copier = fields.length == 1 ? fields[0]::copy : (t, s) -> { for (Field field : fields) field.copy(t, s); };
+        Copier copier = fields.length == 1 ? fields[0]::copy : (target, source) -> { for (Field field : fields) field.copy(target, source); };
         SETTING_NODES.add(new Node(path, rowId, copier));
         if (rowId != null) ROW_NODES.put(rowId, path);
     }
@@ -165,6 +167,13 @@ public final class SettingPermissions {
             if (allowed.test(path)) return true;
         }
         return false;
+    }
+
+    /** {@code colours} with every colour that may be changed back at its default; locked ones keep their value. */
+    public static DynamicMinimapColours resetColours(Predicate<String> allowed, DynamicMinimapColours colours) {
+        for (DynamicMinimapColours.Key key : DynamicMinimapColours.Key.values())
+            if (allowed.test(forColour(key))) colours = colours.reset(key);
+        return colours;
     }
 
     /** Permission check for a real player against the player command tree. */

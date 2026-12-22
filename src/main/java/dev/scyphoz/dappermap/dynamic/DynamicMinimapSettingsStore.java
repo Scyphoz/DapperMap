@@ -1,14 +1,21 @@
 package dev.scyphoz.dappermap.dynamic;
 
+import dev.scyphoz.dappermap.util.DapperMapUtil;
+
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import dev.scyphoz.dappermap.util.DapperMapUtil;
 
 /**
  * Persists settings as small JSON files and caches active values in memory.
@@ -69,7 +76,7 @@ public final class DynamicMinimapSettingsStore {
     /** Pairs each file read or write with its lastWritten update, so the two never disagree. */
     private final Object fileLock = new Object();
     /** One background thread per store: settings files are never written on a world thread. */
-    private final java.util.concurrent.ExecutorService writer = java.util.concurrent.Executors.newSingleThreadExecutor(
+    private final ExecutorService writer = Executors.newSingleThreadExecutor(
             DapperMapUtil.daemonThreads("DapperMap-Settings-IO"));
     /** Matches every "key": value pair (booleans and integers) in one pass over the file. */
     private static final Pattern FIELD = Pattern.compile("\"([A-Za-z_][\\w-]*)\"\\s*:\\s*(true|false|-?\\d+)");
@@ -99,7 +106,7 @@ public final class DynamicMinimapSettingsStore {
 
     /**
      * Reads a connecting player's file on the settings I/O thread (queued behind any pending
-     * write for them), ready for {@link #get}. Harmless if never used: load() reads as before.
+     * write for them), ready for {@link #get}. Harmless if never used: load() then reads the file itself.
      */
     public void prefetch(UUID uuid) {
         if (uuid == null || this.singleFile != null || this.cache.containsKey(uuid)) return;
@@ -116,7 +123,7 @@ public final class DynamicMinimapSettingsStore {
                     }
                 }
             });
-        } catch (java.util.concurrent.RejectedExecutionException shutDown) {
+        } catch (RejectedExecutionException shutDown) {
             // Shutting down: load() reads the file directly.
         }
     }
@@ -124,8 +131,8 @@ public final class DynamicMinimapSettingsStore {
     /** True when this player has a settings file on disk, i.e. they are not a new player. */
     public boolean hasStoredSettings(UUID uuid) {
         if (uuid == null) return false;
-        String ready = this.prefetched.get(uuid);
-        if (ready != null && !this.hasFile.containsKey(uuid)) return ready != NO_FILE; // No disk check.
+        String prefetchedText = this.prefetched.get(uuid);
+        if (prefetchedText != null && !this.hasFile.containsKey(uuid)) return prefetchedText != NO_FILE; // No disk check.
         return this.hasFile.computeIfAbsent(uuid, ignored -> Files.exists(this.file(uuid)));
     }
 
@@ -175,16 +182,18 @@ public final class DynamicMinimapSettingsStore {
         this.enqueue(uuid, new Pending(settings.copy(), this.bases.get(uuid)));
     }
 
+    /** Queues a save for the settings I/O thread. */
     private void enqueue(UUID uuid, Pending pending) {
         // Only the first queued change for a player schedules a job; later ones replace its data.
         if (this.pendingWrites.put(uuid, pending) != null) return;
         try {
             this.writer.execute(() -> this.flushOne(uuid));
-        } catch (java.util.concurrent.RejectedExecutionException shutDown) {
+        } catch (RejectedExecutionException shutDown) {
             this.flushOne(uuid); // Writer stopped (server shutting down): write directly.
         }
     }
 
+    /** Writes one player's queued settings, or deletes the file when nothing differs. I/O thread. */
     private void flushOne(UUID uuid) {
         // The entry stays queued until its file is written, so a rejoin in between (load())
         // reads these values instead of the old file.
@@ -208,7 +217,7 @@ public final class DynamicMinimapSettingsStore {
             // A newer change arrived during this write (it scheduled no job of its own): write it too.
             try {
                 this.writer.execute(() -> this.flushOne(uuid));
-            } catch (java.util.concurrent.RejectedExecutionException shutDown) {
+            } catch (RejectedExecutionException shutDown) {
                 this.flushOne(uuid);
             }
         }
@@ -225,7 +234,7 @@ public final class DynamicMinimapSettingsStore {
     public void shutdown() {
         this.writer.shutdown();
         try {
-            if (!this.writer.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)) this.writer.shutdownNow();
+            if (!this.writer.awaitTermination(5, TimeUnit.SECONDS)) this.writer.shutdownNow();
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         }
@@ -247,7 +256,7 @@ public final class DynamicMinimapSettingsStore {
         this.prefetched.remove(uuid); // The file is about to change (or is confirmed): read-ahead is stale.
         if (json.equals(this.lastWritten.get(uuid))) return; // File already holds exactly this.
         this.lastWritten.remove(uuid); // Unknown state if the write below fails.
-        DapperMapUtil.writeAtomically(this.file(uuid), json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        DapperMapUtil.writeAtomically(this.file(uuid), json.getBytes(StandardCharsets.UTF_8));
         this.lastWritten.put(uuid, json);
     }
 
@@ -256,22 +265,22 @@ public final class DynamicMinimapSettingsStore {
      * the base is unknown), or null when nothing differs. The legacy "position" key is never
      * written; hudPositionX/Y replaced it. Integer.toString always uses ASCII digits.
      */
-    private static String json(DynamicMinimapSetting s, DynamicMinimapSetting b) {
+    private static String json(DynamicMinimapSetting settings, DynamicMinimapSetting base) {
         StringBuilder out = new StringBuilder(256).append("{\n  \"format\": ").append(FORMAT);
         int empty = out.length();
-        boolean all = b == null;
+        boolean all = base == null;
         // One "key": value line per setting that differs from the base, in Field (file) order.
         for (DynamicMinimapSetting.Field field : DynamicMinimapSetting.Field.all()) {
-            int value = field.get(s);
-            if (!all && value == field.get(b)) continue;
+            int value = field.get(settings);
+            if (!all && value == field.get(base)) continue;
             out.append(",\n  \"").append(field.key).append("\": ");
             if (field.bool) out.append(value != 0); else out.append(value);
         }
         // Colours are compared one by one, so changing one colour never pins the others.
-        if (all || !s.colours.equals(b.colours)) {
+        if (all || !settings.colours.equals(base.colours)) {
             for (DynamicMinimapColours.Key key : DynamicMinimapColours.Key.values()) {
-                int rgb = s.colours.rgb(key);
-                if (all || rgb != b.colours.rgb(key)) field(out, "colour_" + key.storeId, rgb);
+                int rgb = settings.colours.rgb(key);
+                if (all || rgb != base.colours.rgb(key)) field(out, "colour_" + key.storeId, rgb);
             }
         }
         return out.length() == empty ? null : out.append("\n}\n").toString();
@@ -281,6 +290,12 @@ public final class DynamicMinimapSettingsStore {
         out.append(",\n  \"").append(key).append("\": ").append(value);
     }
 
+    /**
+     * A player's settings: {@code defaults} with the values from their file on top. Uses a queued
+     * save or the text read ahead at connect when there is one, so the world thread seldom touches
+     * the disk. Also understands the older file formats. Never fails: an unreadable file gives the
+     * defaults.
+     */
     private DynamicMinimapSetting load(UUID uuid, DynamicMinimapSetting defaults) {
         DynamicMinimapSetting settings = defaults.copy();
         if (uuid == null) {
@@ -306,14 +321,14 @@ public final class DynamicMinimapSettingsStore {
         }
         Path file = this.file(uuid);
         // Read ahead at connect (settings I/O thread)? Then no disk access here (world thread).
-        String ready = this.prefetched.remove(uuid);
-        boolean exists = ready != null ? ready != NO_FILE : Files.exists(file);
+        String prefetchedText = this.prefetched.remove(uuid);
+        boolean exists = prefetchedText != null ? prefetchedText != NO_FILE : Files.exists(file);
         this.hasFile.put(uuid, exists);
         if (exists) {
             try {
                 String text;
                 synchronized (this.fileLock) { // Never between a write and its lastWritten update.
-                    text = ready != null ? ready : Files.readString(file);
+                    text = prefetchedText != null ? prefetchedText : Files.readString(file);
                     this.lastWritten.put(uuid, text);
                 }
                 Map<String, String> json = fields(text);
@@ -363,9 +378,9 @@ public final class DynamicMinimapSettingsStore {
         return settings;
     }
 
-    /** Every "key": value pair in the file (first occurrence wins, as before). */
+    /** Every "key": value pair in the file (the first of a repeated key wins). */
     private static Map<String, String> fields(String json) {
-        Map<String, String> out = new java.util.HashMap<>(96);
+        Map<String, String> out = new HashMap<>(96);
         Matcher matcher = FIELD.matcher(json);
         while (matcher.find()) out.putIfAbsent(matcher.group(1), matcher.group(2));
         return out;
@@ -381,6 +396,7 @@ public final class DynamicMinimapSettingsStore {
         return "true".equals(value) ? Boolean.TRUE : "false".equals(value) ? Boolean.FALSE : null;
     }
 
+    /** A whole number from the file; null when missing or not a number. */
     private static Integer extractInt(Map<String, String> json, String key) {
         String value = json.get(key);
         if (value == null || value.equals("true") || value.equals("false")) return null;

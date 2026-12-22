@@ -1,12 +1,15 @@
 package dev.scyphoz.dappermap.dynamic;
 
+import dev.scyphoz.dappermap.util.DapperMapUtil;
+
 import java.awt.Color;
 import java.util.Arrays;
+import java.util.Locale;
 
 /** Immutable per-player RGB palette. Existing opacity and terrain colours are retained. */
 public final class DynamicMinimapColours {
     public enum Key {
-        // id: the name used by /mm colours and the settings page; storeId: the key saved in settings
+        // id: the name used by /dappermap colours and the settings page; storeId: the key saved in settings
         // files (unchanged since earlier versions, so players' saved colours keep loading).
         EDGE("map-edge", "edge", "Frame", "Map Edge", "The bright edge around the map.", 0x7B6CFF),
         TICKS("cardinal-dashes", "ticks", "Frame", "Cardinal Dashes", "The large N, E, S and W dashes, and the outline of the letter badges.", 0x57D8D0),
@@ -35,10 +38,21 @@ public final class DynamicMinimapColours {
             this.id = id; this.storeId = storeId; this.group = group; this.label = label;
             this.description = description; this.defaultRgb = defaultRgb;
         }
+        /** The colour with this name (any case), or null. */
         public static Key find(String id) {
             if (id == null) return null;
             for (Key key : values()) if (key.id.equalsIgnoreCase(id)) return key;
             return null;
+        }
+        /** The colour's name in a player's language (translation key "colour.<id>"). */
+        public String name(DapperMapUtil.Lang lang) { return lang.get("colour." + this.id, this.label); }
+        /** What the colour is used for, in a player's language. */
+        public String description(DapperMapUtil.Lang lang) { return lang.get("colour." + this.id + ".desc", this.description); }
+        /** "Frame / Map Edge" in a player's language, for lists and the settings page's dropdown. */
+        public String entry(DapperMapUtil.Lang lang) {
+            String groupKey = "colours.group." + this.group.toLowerCase(Locale.ROOT).replace(' ', '_');
+            return lang.format("colours.entry", "{group} / {name}",
+                    "group", lang.get(groupKey, this.group), "name", this.name(lang));
         }
     }
     private static final DynamicMinimapColours DEFAULT = new DynamicMinimapColours();
@@ -54,12 +68,13 @@ public final class DynamicMinimapColours {
         this(Arrays.stream(Key.values()).mapToInt(key -> key.defaultRgb).toArray());
     }
 
+    /** Prepares the text and Color forms once, so readers never create them per tick. */
     private DynamicMinimapColours(int[] values) {
         this.values = values;
         this.hexValues = new String[values.length];
         this.opaqueColours = new Color[values.length];
         for (int i = 0; i < values.length; i++) {
-            this.hexValues[i] = "#" + dev.scyphoz.dappermap.util.DapperMapUtil.hex6(values[i]);
+            this.hexValues[i] = "#" + DapperMapUtil.hex6(values[i]);
             this.opaqueColours[i] = new Color(0xFF000000 | values[i], true);
         }
         // Frame images hold the edge and marks only (the letters are native labels), so a
@@ -75,13 +90,16 @@ public final class DynamicMinimapColours {
     public Color awt(Key key, int alpha) {
         return alpha == 255 ? opaqueColours[key.ordinal()] : new Color((alpha << 24) | rgb(key), true);
     }
+    /** A copy with one colour changed. */
     public DynamicMinimapColours with(Key key, int rgb) {
         if (key == null || rgb < 0 || rgb > 0xffffff) throw new IllegalArgumentException("Invalid RGB colour");
         if (rgb(key) == rgb) return this;
         int[] next = values.clone(); next[key.ordinal()] = rgb; return new DynamicMinimapColours(next);
     }
     public DynamicMinimapColours reset(Key key) { return with(key, key.defaultRgb); }
+    /** Identifies the colours the frame image uses, for its caches. */
     public String frameKey() { return frameKey; }
+    /** Identifies the colour the locator arrow uses, for its caches. */
     public String arrowKey() { return arrowKey; }
     /** Accept #RRGGBB, RRGGBB, or three decimal channels separated by spaces/commas. */
     public static int parse(String input) {
@@ -101,6 +119,6 @@ public final class DynamicMinimapColours {
         } catch (NumberFormatException e) { throw new IllegalArgumentException("Invalid RGB colour"); }
         return rgb;
     }
-    @Override public boolean equals(Object other) { return other instanceof DynamicMinimapColours p && Arrays.equals(values, p.values); }
+    @Override public boolean equals(Object other) { return other instanceof DynamicMinimapColours colours && Arrays.equals(values, colours.values); }
     @Override public int hashCode() { return Arrays.hashCode(values); }
 }

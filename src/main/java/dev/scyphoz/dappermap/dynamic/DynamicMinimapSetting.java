@@ -1,6 +1,11 @@
 package dev.scyphoz.dappermap.dynamic;
 
 import dev.scyphoz.dappermap.config.DapperMapConfig;
+import dev.scyphoz.dappermap.util.DapperMapUtil;
+
+import java.util.function.ObjIntConsumer;
+import java.util.function.ToIntFunction;
+
 import static dev.scyphoz.dappermap.util.DapperMapUtil.clamp;
 
 /** Mutable per-player (or administrator-default) settings consumed by every minimap subsystem. */
@@ -120,7 +125,7 @@ public final class DynamicMinimapSetting {
     public int hudPositionX = 100;
     public int hudPositionY = 0;
 
-    /** Position of the information panel relative to the map image. */
+    /** Shows the Info Panel; off hides every readout at once. */
     public boolean infoPanelEnabled = true;
 
     /** Position of the information panel relative to the map image. */
@@ -152,7 +157,7 @@ public final class DynamicMinimapSetting {
     public boolean showCompassDashes = true;
     /** Compass ring: the large dashes at N/E/S/W. When off, the letters move out to their place. */
     public boolean showCardinalDashes = true;
-    /** Master switch for DapperMap's BetterMap waypoint and cave integrations. */
+    /** Master switch for DapperMap's BetterMap integration (its waypoints). */
     public boolean betterMapEnabled = true;
     public boolean betterMapMarkersEnabled = true;
     // Font Size (percent of the standard size): Info Panel title, headings and values, and the
@@ -232,12 +237,12 @@ public final class DynamicMinimapSetting {
         public final String key;
         /** True for an on/off setting (stored as true/false), false for a number. */
         public final boolean bool;
-        private final java.util.function.ToIntFunction<DynamicMinimapSetting> getter;
-        private final java.util.function.ObjIntConsumer<DynamicMinimapSetting> setter;
+        private final ToIntFunction<DynamicMinimapSetting> getter;
+        private final ObjIntConsumer<DynamicMinimapSetting> setter;
         private static final Field[] ALL = values();
 
-        Field(String key, boolean bool, java.util.function.ToIntFunction<DynamicMinimapSetting> getter,
-              java.util.function.ObjIntConsumer<DynamicMinimapSetting> setter) {
+        Field(String key, boolean bool, ToIntFunction<DynamicMinimapSetting> getter,
+              ObjIntConsumer<DynamicMinimapSetting> setter) {
             this.key = key;
             this.bool = bool;
             this.getter = getter;
@@ -260,6 +265,7 @@ public final class DynamicMinimapSetting {
     }
 
 
+    /** The mod's defaults with the server config's starting values applied. */
     public static DynamicMinimapSetting fromConfig(DapperMapConfig config) {
         DynamicMinimapSetting settings = new DynamicMinimapSetting();
         settings.enabled = config.isEnabledByDefault();
@@ -340,8 +346,14 @@ public final class DynamicMinimapSetting {
         return Math.max(baseSize, Math.round(baseSize * this.sizePixels / 220.0F));
     }
 
+    /** True when the map turns so that the way the player faces is up; false when north stays up. */
+    public boolean isPlayerUp() {
+        return this.rotationMode == ROTATION_PLAYER_UP;
+    }
+
+    /** True for the round map, false for the square one. */
     public boolean isCircle() {
-        return this.shape == 1;
+        return this.shape == SHAPE_CIRCLE;
     }
 
     /** Synchronized: live session settings are updated under this object's lock (DapperMapSessionManager). */
@@ -370,13 +382,14 @@ public final class DynamicMinimapSetting {
         return true;
     }
 
+    /** Brings every value into its allowed range. Called on anything loaded, typed or received. */
     public void normalize() {
         if (this.rotationMode != ROTATION_NORTH_UP
                 && this.rotationMode != ROTATION_PLAYER_UP) {
             this.rotationMode = ROTATION_NORTH_UP;
         }
 
-        if (this.shape != 1 && this.shape != 0) {
+        if (this.shape != SHAPE_CIRCLE && this.shape != SHAPE_SQUARE) {
             this.shape = 1;
         }
 
@@ -396,7 +409,7 @@ public final class DynamicMinimapSetting {
         this.infoPanelTextAlignment = clamp(this.infoPanelTextAlignment, INFO_ALIGN_LEFT, INFO_ALIGN_RIGHT);
         this.critterFilter = clamp(this.critterFilter, CRITTERS_SHOW, CRITTERS_HIDE_BOTH);
         // Unknown region index (hand-edited file): back to UTC.
-        if (this.localTimeZone < 0 || this.localTimeZone >= dev.scyphoz.dappermap.util.DapperMapUtil.LocalTimeZones.count())
+        if (this.localTimeZone < 0 || this.localTimeZone >= DapperMapUtil.LocalTimeZones.count())
             this.localTimeZone = 0;
 
         this.updateSpeed = clamp(this.updateSpeed, SPEED_FASTEST, SPEED_SLOWEST);
@@ -431,7 +444,7 @@ public final class DynamicMinimapSetting {
 
     /** Convert a signed logical HUD coordinate into display-space units. */
     public int displayCoordinate(int logicalValue) {
-        return dev.scyphoz.dappermap.util.DapperMapUtil.scaled(logicalValue, this.interfaceScalePercent);
+        return DapperMapUtil.scaled(logicalValue, this.interfaceScalePercent);
     }
 
     /** Convert a logical HUD dimension into a positive display-space size. */
@@ -456,7 +469,7 @@ public final class DynamicMinimapSetting {
     private static final int PAN = 0, MARKERS = 1, SIGNATURE = 2, TERRAIN = 3, ROTATION_POLL = 4, ROTATION = 5, OVERLAY = 6,
             REFRESH = 7;
 
-    /** Timing of one kind at the current speed; an out-of-range speed uses normal, as before. */
+    /** Timing of one kind at the current speed; an out-of-range speed uses normal. */
     private long timing(int kind) {
         int speed = this.updateSpeed;
         return SPEED_TIMINGS[kind][speed >= SPEED_FASTEST && speed <= SPEED_SLOWEST ? speed : 2];

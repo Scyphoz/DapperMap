@@ -15,21 +15,40 @@ import com.hypixel.hytale.server.core.universe.world.storage.EntityStore;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapMarker.Style;
 import dev.scyphoz.dappermap.integration.BetterMapIntegration;
 import dev.scyphoz.dappermap.integration.NativeWorldMapIntegration;
+import dev.scyphoz.dappermap.service.DapperMapServerLoad;
+import dev.scyphoz.dappermap.util.DapperMapUtil;
+import org.joml.Vector3d;
+
 import java.time.LocalDateTime;
+import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.RandomAccess;
+import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-
-import dev.scyphoz.dappermap.service.DapperMapServerLoad;
-import org.joml.Vector3d;
-import dev.scyphoz.dappermap.util.DapperMapUtil;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /**
  * Runs one player's minimap update loop, coordinating terrain renders, marker scans,
@@ -38,9 +57,9 @@ import dev.scyphoz.dappermap.util.DapperMapUtil;
 public final class DynamicMinimapSession {
     private static final int SELF_BUCKETS = DynamicMinimapRenderer.SELF_ARROW_BUCKETS;
     private static final int RENDER_THREADS = Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors() / 4));
-    private static final ExecutorService RENDER_POOL = new java.util.concurrent.ThreadPoolExecutor(
+    private static final ExecutorService RENDER_POOL = new ThreadPoolExecutor(
             RENDER_THREADS, RENDER_THREADS, 0L, TimeUnit.MILLISECONDS,
-            new java.util.concurrent.ArrayBlockingQueue<>(64), DapperMapUtil.daemonThreads("DapperMap-Render"),
+            new ArrayBlockingQueue<>(64), DapperMapUtil.daemonThreads("DapperMap-Render"),
             (rejectedTask, executor) -> { throw PoolSaturated.INSTANCE; });
 
     /**
@@ -48,7 +67,7 @@ public final class DynamicMinimapSession {
      * no stack trace: under overload every session retries each tick, and AbortPolicy built a
      * new exception with a full stack trace for every refusal.
      */
-    private static final class PoolSaturated extends java.util.concurrent.RejectedExecutionException {
+    private static final class PoolSaturated extends RejectedExecutionException {
         private static final long serialVersionUID = 1L;
         static final PoolSaturated INSTANCE = new PoolSaturated();
         private PoolSaturated() { super("DapperMap render pool saturated"); }
@@ -58,7 +77,7 @@ public final class DynamicMinimapSession {
     /** False means saturation or shutdown; callers can retry on a later tick. */
     public static boolean renderAsync(Runnable work) {
         try { RENDER_POOL.execute(timed(work)); return true; }
-        catch (java.util.concurrent.RejectedExecutionException rejected) {
+        catch (RejectedExecutionException rejected) {
             DapperMapServerLoad.recordRejection(); // Admin stats / load shedding.
             return false;
         }
@@ -75,14 +94,14 @@ public final class DynamicMinimapSession {
 
     /** {running jobs, queued jobs, pool threads} for /dappermap admin stats. */
     public static int[] renderPoolStatus() {
-        var pool = (java.util.concurrent.ThreadPoolExecutor) RENDER_POOL;
+        var pool = (ThreadPoolExecutor) RENDER_POOL;
         return new int[]{pool.getActiveCount(), pool.getQueue().size(), pool.getPoolSize()};
     }
 
-    private final java.util.concurrent.ConcurrentMap<String, java.util.concurrent.atomic.AtomicBoolean> renderPending = new java.util.concurrent.ConcurrentHashMap<>();
+    private final ConcurrentMap<String, AtomicBoolean> renderPending = new ConcurrentHashMap<>();
     /** One queued world task per kind and world; {@code next} holds the newest work for it. */
-    private record WorldTask(World world, java.util.concurrent.atomic.AtomicReference<Runnable> next) {}
-    private final java.util.concurrent.ConcurrentMap<String, WorldTask> worldPending = new java.util.concurrent.ConcurrentHashMap<>();
+    private record WorldTask(World world, AtomicReference<Runnable> next) {}
+    private final ConcurrentMap<String, WorldTask> worldPending = new ConcurrentHashMap<>();
 
     /**
      * DapperMap's own heartbeat thread. Work on it is limited to cheap checks and handing tasks
@@ -91,12 +110,12 @@ public final class DynamicMinimapSession {
      * this one platform thread so per-player timers never compete with server tasks for those
      * workers, and the session fields marked "scheduler thread only" keep a single writer.
      */
-    private static final java.util.concurrent.ScheduledExecutorService HEARTBEAT =
-            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
+    private static final ScheduledExecutorService HEARTBEAT =
+            Executors.newSingleThreadScheduledExecutor(
                     DapperMapUtil.daemonThreads("DapperMap-Heartbeat"));
 
     /** Shared scheduler for DapperMap's periodic housekeeping (the server load sampler). */
-    public static java.util.concurrent.ScheduledExecutorService heartbeat() { return HEARTBEAT; }
+    public static ScheduledExecutorService heartbeat() { return HEARTBEAT; }
 
     public static void shutdownRendering() {
         HEARTBEAT.shutdownNow();
@@ -110,9 +129,13 @@ public final class DynamicMinimapSession {
         return pending != null && pending.get();
     }
 
+    /**
+     * Runs work on the render pool, at most one job of each {@code kind} at a time. It is skipped if
+     * the HUD or world changed before it starts. False when nothing was queued: try again later.
+     */
     private boolean submitRender(String kind, Runnable work) {
         if (!this.canRenderHud(this.hud)) return false;
-        var pending = renderPending.computeIfAbsent(kind, ignored -> new java.util.concurrent.atomic.AtomicBoolean());
+        var pending = renderPending.computeIfAbsent(kind, ignored -> new AtomicBoolean());
         if (!pending.compareAndSet(false, true)) return false;
         World sourceWorld = this.lastObservedWorld;
         DynamicMinimapHud sourceHud = this.hud;
@@ -128,16 +151,19 @@ public final class DynamicMinimapSession {
         return true;
     }
 
+    /** The world the player is in now, or null. */
     private World currentWorld() {
         UUID worldUuid = this.playerRef.getWorldUuid();
         return worldUuid == null ? null : Universe.get().getWorld(worldUuid);
     }
 
+    /** True while this session is running and {@code expected} is still the HUD on screen. */
     private boolean canRenderHud(DynamicMinimapHud expected) {
         return this.running && this.settings.enabled && expected != null
                 && expected == this.hud && expected.isShown();
     }
 
+    /** Whether a queued world task should still run. */
     private boolean worldTaskAllowed(String kind) {
         // Tick handles disabling; overlay completion must clear its admission flag.
         return this.running && (kind.equals("tick") || kind.equals("overlay delivery")
@@ -164,12 +190,12 @@ public final class DynamicMinimapSession {
      * Queues work for the world thread, one task per kind. Latest wins: work arriving while a
      * task of the same kind is still queued replaces the older work (it would only be rejected
      * as stale), so a newer render is never discarded under world-thread lag. A delivery that
-     * arrives while one is running is queued after it; a tick then is dropped as before (ticks
+     * arrives while one is running is queued after it; a tick then is dropped instead (ticks
      * read live state, and stacking them would only add world-thread load under lag).
      */
     private void executeWorld(World world, String kind, Runnable work) {
         var token = worldPending.compute(kind, (ignored, old) -> old != null && old.world() == world
-                ? old : new WorldTask(world, new java.util.concurrent.atomic.AtomicReference<>()));
+                ? old : new WorldTask(world, new AtomicReference<>()));
         var next = token.next();
         if (!this.worldTaskAllowed(kind) || !world.isAlive()) return;
         if (kind.equals("tick")) {
@@ -180,7 +206,11 @@ public final class DynamicMinimapSession {
         this.queueWorldTask(world, kind, next);
     }
 
-    private void queueWorldTask(World world, String kind, java.util.concurrent.atomic.AtomicReference<Runnable> next) {
+    /**
+     * Hands the newest work of one kind to the world thread. See executeWorld for how newer work
+     * replaces older.
+     */
+    private void queueWorldTask(World world, String kind, AtomicReference<Runnable> next) {
         try {
             world.execute(labelled(kind, () -> {
                 Runnable latest = next.getAndSet(RUNNING);
@@ -208,8 +238,9 @@ public final class DynamicMinimapSession {
     private volatile ScheduledFuture<?> task;
     private volatile boolean running = false;
     private volatile CompletableFuture<Void> staticAssetsReady;
-    private final java.util.concurrent.atomic.AtomicBoolean staticAssetsQueued = new java.util.concurrent.atomic.AtomicBoolean();
+    private final AtomicBoolean staticAssetsQueued = new AtomicBoolean();
 
+    /** Draws the clip masks and first images on the render pool, before the HUD is built. */
     private void queueStaticAssets() {
         if (!this.running || !this.settings.enabled) return;
         CompletableFuture<Void> ready = this.staticAssetsReady;
@@ -225,7 +256,7 @@ public final class DynamicMinimapSession {
         })) this.staticAssetsQueued.set(false);
     }
     // Initial overlay pre-render state (world thread reads/writes the plain flags).
-    private final java.util.concurrent.atomic.AtomicBoolean overlayPrepareQueued = new java.util.concurrent.atomic.AtomicBoolean();
+    private final AtomicBoolean overlayPrepareQueued = new AtomicBoolean();
     private boolean overlayPrepareAttempted;
     private boolean overlayPrepareFellBack;
     private volatile DynamicMinimapHud hud;
@@ -256,7 +287,7 @@ public final class DynamicMinimapSession {
     private final DynamicAssetPublisher.ImagePublicationCache terrainPublications = new DynamicAssetPublisher.ImagePublicationCache();
 
     /**
-     * Live settings preview (option 3). While a DapperMap settings page is open its draft is the
+     * Live settings preview. While a DapperMap settings page is open its draft is the
      * session's live settings (DapperMapSessionManager.previewDraft) and the session keeps running
      * instead of pausing for the page, so its HUD state is exactly what the HUD would show with
      * the draft. After a tick, a changed state is handed to the page's listener on the world thread:
@@ -264,7 +295,7 @@ public final class DynamicMinimapSession {
      * creatures move or terrain changes. The HUD is hidden by the client while a page is open; the
      * session sends it the same updates it would send without a page.
      */
-    private volatile java.util.function.Consumer<DynamicMinimapRenderer.LiveSnapshot> previewListener;
+    private volatile Consumer<DynamicMinimapRenderer.LiveSnapshot> previewListener;
     /** When the draft last changed (ms): pushes run at the fast cadence for a short while after. */
     private volatile long previewDraftChangedMs;
     private long lastPreviewPushMs;
@@ -274,7 +305,7 @@ public final class DynamicMinimapSession {
     private static final long PREVIEW_PUSH_MS = 1500L, PREVIEW_PUSH_FAST_MS = 250L, PREVIEW_FAST_WINDOW_MS = 3000L;
 
     /** Attaches (or with null, detaches) a settings page's live preview listener. Any thread. */
-    public void setPreviewListener(java.util.function.Consumer<DynamicMinimapRenderer.LiveSnapshot> listener) {
+    public void setPreviewListener(Consumer<DynamicMinimapRenderer.LiveSnapshot> listener) {
         this.previewListener = listener;
         this.previewDraftChangedMs = System.currentTimeMillis();
         this.lastPreviewSnapshot = null;
@@ -283,7 +314,7 @@ public final class DynamicMinimapSession {
     }
 
     /** The current listener (compared by the manager so one page never detaches another's). */
-    public java.util.function.Consumer<DynamicMinimapRenderer.LiveSnapshot> previewListener() {
+    public Consumer<DynamicMinimapRenderer.LiveSnapshot> previewListener() {
         return this.previewListener;
     }
 
@@ -350,27 +381,22 @@ public final class DynamicMinimapSession {
         else if (marker.assetPath != null && NativeWorldMapIntegration.DEATH_ICON.equalsIgnoreCase(
                 marker.assetPath.substring(marker.assetPath.lastIndexOf('/') + 1))) kind = DynamicMinimapRenderer.MARKER_DEATH;
         else kind = DynamicMinimapRenderer.MARKER_MAP; // Hytale world-map icons and imageless world-map dots.
-        double ppb = DynamicMinimapRenderer.pixelsPerBlock(this.settings);
+        double pixelsPerBlock = DynamicMinimapRenderer.pixelsPerBlock(this.settings);
         double angle = this.acceptedMapAngle(this.peekYaw());
         double cos = Math.cos(angle), sin = Math.sin(angle);
         int mapSize = this.settings.sizePixels;
         double x, y;
         if (marker.clampToEdge) {
             // Edge markers: viewport position around the player, held inside the map edge.
-            double playerX = Double.isNaN(this.lastObservedX) ? this.bufferCenterX : this.lastObservedX;
-            double playerZ = Double.isNaN(this.lastObservedZ) ? this.bufferCenterZ : this.lastObservedZ;
-            double rx = (marker.x - playerX) * ppb, rz = (marker.z - playerZ) * ppb;
-            double[] clamped = this.clampMarkerToVisibleMap(mapSize / 2.0 + rx * cos - rz * sin,
-                    mapSize / 2.0 + rx * sin + rz * cos, this.settings.scaledMarkerSize(marker.size));
+            double[] visible = this.viewportPosition(marker, pixelsPerBlock, cos, sin);
+            double[] clamped = this.clampMarkerToVisibleMap(visible[0], visible[1], this.settings.scaledMarkerSize(marker.size));
             x = clamped[0];
             y = clamped[1];
         } else {
-            int bufferPixels = this.hud.bufferPixels();
-            double dx = (marker.x - this.bufferCenterX) * ppb, dz = (marker.z - this.bufferCenterZ) * ppb;
-            double bx = dx * cos - dz * sin + bufferPixels / 2.0D, bz = dx * sin + dz * cos + bufferPixels / 2.0D;
+            double[] buffer = this.bufferPosition(marker, pixelsPerBlock, this.hud.bufferPixels(), cos, sin);
             int[] pan = this.hud.panOffset(); // Map markers move with the terrain pan, as on the HUD.
-            x = pan[0] + bx;
-            y = pan[1] + bz;
+            x = pan[0] + buffer[0];
+            y = pan[1] + buffer[1];
         }
         if (x < 0 || y < 0 || x > mapSize || y > mapSize) return; // Off the map.
         boolean icon = marker.style == Style.CREATURE || marker.style == Style.PLAYER;
@@ -422,15 +448,15 @@ public final class DynamicMinimapSession {
     private record MarkerAssetKey(Style style, String source, int rgb) {}
     /** Icons sent to this client: least recently used dropped beyond 256 (clearing all made every marker blink). */
     // Synchronized: also read on the render pool (prepareThreatColours).
-    private final java.util.Map<MarkerAssetKey, String> markerAssets = DapperMapUtil.lruMap(256, true);
-    private final java.util.concurrent.ConcurrentMap<MarkerAssetKey, DynamicAssetPublisher.PreparedAsset> preparedMarkerAssets = new java.util.concurrent.ConcurrentHashMap<>();
-    private final java.util.concurrent.ConcurrentMap<MarkerAssetKey, Boolean> markerAssetsPending = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<MarkerAssetKey, String> markerAssets = DapperMapUtil.lruMap(256, true);
+    private final ConcurrentMap<MarkerAssetKey, DynamicAssetPublisher.PreparedAsset> preparedMarkerAssets = new ConcurrentHashMap<>();
+    private final ConcurrentMap<MarkerAssetKey, Boolean> markerAssetsPending = new ConcurrentHashMap<>();
     private volatile long markerAssetGeneration;
     /** Icons whose preparation failed, with the failure time, to avoid retry storms. */
-    private final java.util.concurrent.ConcurrentMap<MarkerAssetKey, Long> failedMarkerAssets = new java.util.concurrent.ConcurrentHashMap<>();
+    private final ConcurrentMap<MarkerAssetKey, Long> failedMarkerAssets = new ConcurrentHashMap<>();
     private static final long FAILED_ICON_RETRY_MS = 30000L;
     /** Last icon path shown per creature type, used while a new colour variant is prepared. */
-    private final java.util.Map<String, String> creatureIconFallback = DapperMapUtil.lruMap(256, false);
+    private final Map<String, String> creatureIconFallback = DapperMapUtil.lruMap(256, false);
     /** Attacking creature icons alternate between two edge colours at this interval (or slower). */
     private static final long PULSE_MS = 300L;
     private boolean pulseOn;
@@ -440,6 +466,7 @@ public final class DynamicMinimapSession {
     private boolean memoryPulseOn;
     private long lastMemoryPulseToggleMs;
 
+    /** Forgets every prepared marker icon, after a teleport, world or colour change. */
     private void invalidateMarkerAssets() {
         ++this.markerAssetGeneration;
         this.markerAssets.clear();
@@ -551,8 +578,7 @@ public final class DynamicMinimapSession {
     private static final int PREPARED_LIMIT = 512;
 
     private void putPrepared(MarkerAssetKey key, DynamicAssetPublisher.PreparedAsset asset) {
-        if (this.preparedMarkerAssets.size() >= PREPARED_LIMIT) this.preparedMarkerAssets.clear();
-        this.preparedMarkerAssets.put(key, asset);
+        DapperMapUtil.putBounded(this.preparedMarkerAssets, key, asset, PREPARED_LIMIT);
     }
 
     /** Creature face icon (CREATURE), player head icon (PLAYER) or coloured dot (DOT) in {@code rgb}. Render pool only. */
@@ -597,7 +623,7 @@ public final class DynamicMinimapSession {
     /** A pass older than this is abandoned (a provider that never returns), so a new one can start. */
     private static final long WORLD_MAP_PASS_TIMEOUT_MS = 30_000L;
     /** Compass alerts: marker id -> when its alert started (world thread only). */
-    private final java.util.Map<String, Long> alertStarts = new java.util.HashMap<>();
+    private final Map<String, Long> alertStarts = new HashMap<>();
     /** Alert markers grow by about a quarter of their size during the "on" half of a pulse (even, so they stay centred). */
     private static int alertGrowth(int size) { return Math.max(2, (size / 4) & ~1); }
     /** Integration switches used by the last world-map scan; a change forces a rescan. */
@@ -645,7 +671,6 @@ public final class DynamicMinimapSession {
     /** True while the shown player-up frame is a reduced mid-turn frame (world thread only). */
     private boolean displayedRotationReduced;
     private final ReadoutCache readouts = new ReadoutCache();
-    private boolean wasAlive = true;
     // Detect discontinuous movement even when the player stays in the same world.
     private volatile World lastObservedWorld;
     private double lastObservedX = Double.NaN;
@@ -741,16 +766,17 @@ public final class DynamicMinimapSession {
 
     /** Sends every locator heading again (new colour, or the client lost its images). */
     private void resetSelfArrows() {
-        java.util.Arrays.fill(this.selfArrowDelivered, false);
+        Arrays.fill(this.selfArrowDelivered, false);
         this.selfArrowsComplete = false;
     }
 
     /** Bumped by every start: a cleanup task posted by an earlier stop then no longer applies. */
     private final AtomicInteger lifecycle = new AtomicInteger();
     /** World-thread cleanup from stop() that has not run yet (taken exactly once; see stop). */
-    private final java.util.concurrent.atomic.AtomicReference<Runnable> pendingCleanup =
-            new java.util.concurrent.atomic.AtomicReference<>();
+    private final AtomicReference<Runnable> pendingCleanup =
+            new AtomicReference<>();
 
+    /** Starts the update loop. The HUD appears a tick or two later, once its images are ready. */
     public void start() {
         if (!this.running) {
             this.lifecycle.incrementAndGet();
@@ -765,10 +791,11 @@ public final class DynamicMinimapSession {
 
     }
 
-    public void stop() {
-        this.stop(true);
-    }
-
+    /**
+     * Ends the session for good (turning the map on again makes a new one). Any thread: the parts
+     * only the world thread may touch are cleaned up by a task on that thread. {@code removeHud}:
+     * also take the HUD off the player's screen.
+     */
     public void stop(boolean removeHud) {
         this.running = false;
         if (this.task != null) {
@@ -840,15 +867,14 @@ public final class DynamicMinimapSession {
     }
 
     /**
-     * Self-rescheduling tick. Previously a fixed 25 ms task woke for every player and
-     * discarded most wake-ups; now each player wakes only at its update-speed interval,
+     * Self-rescheduling tick: each player wakes only at their own update-speed interval,
      * which is re-read every tick so speed/rotation changes apply immediately.
      */
     private void scheduleNextTick(long delayMs) {
         if (!this.running) return;
         try {
             this.task = HEARTBEAT.schedule(this::tickSafe, delayMs, TimeUnit.MILLISECONDS);
-        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+        } catch (RejectedExecutionException ignored) {
             // DapperMap is shutting down; the session ends with it.
         }
     }
@@ -881,25 +907,25 @@ public final class DynamicMinimapSession {
                     || Math.abs(Math.IEEEremainder(yaw - this.lastDispatchedYaw, Math.PI * 2.0D)) >= HEADING_EPSILON);
             // Player-up: a heading move starts the turning window, so pending rotations keep the
             // fast cadence (north-up sets this from the locator bucket instead).
-            if (headingMoved && this.settings.rotationMode == 1) this.lastHeadingChangeMs = now;
+            if (headingMoved && this.settings.isPlayerUp()) this.lastHeadingChangeMs = now;
             // Cheap peek at the cached position: an idle player is ticked at the marker cadence.
-            double px = Double.NaN, pz = Double.NaN;
+            double playerX = Double.NaN, playerZ = Double.NaN;
             try {
                 var position = this.playerRef.getTransform().getPosition();
-                px = position.x();
-                pz = position.z();
+                playerX = position.x();
+                playerZ = position.z();
             } catch (RuntimeException ignored) {
                 // Unavailable: treat the player as moving.
             }
-            boolean idle = !Double.isNaN(px) && Math.abs(px - this.lastDispatchedX) < IDLE_MOVE_EPSILON
-                    && Math.abs(pz - this.lastDispatchedZ) < IDLE_MOVE_EPSILON;
+            boolean idle = !Double.isNaN(playerX) && Math.abs(playerX - this.lastDispatchedX) < IDLE_MOVE_EPSILON
+                    && Math.abs(playerZ - this.lastDispatchedZ) < IDLE_MOVE_EPSILON;
             boolean flush = this.flushSoon;
             if (headingMoved || flush || now - this.lastTickMs >= this.tickIntervalMs(idle)) {
                 this.flushSoon = false;
                 this.lastTickMs = now;
                 this.lastDispatchedYaw = yaw;
-                this.lastDispatchedX = px;
-                this.lastDispatchedZ = pz;
+                this.lastDispatchedX = playerX;
+                this.lastDispatchedZ = playerZ;
                 this.tick();
             }
         } catch (Throwable failure) {
@@ -930,6 +956,7 @@ public final class DynamicMinimapSession {
         };
     }
 
+    /** Passes one update to the thread of the world the player is in. */
     private void tick() {
         if (this.running) {
             UUID worldUuid = this.playerRef.getWorldUuid();
@@ -944,6 +971,13 @@ public final class DynamicMinimapSession {
 
     }
 
+    /**
+     * One update of this player's minimap, and the best place to start reading. World thread, so
+     * nothing slow happens here: drawing goes to the render pool and comes back later. In order:
+     * read the player; notice a new world or a teleport; make sure the HUD exists; apply changed
+     * settings; check whether the player is underground; turn, redraw or slide the terrain; rescan
+     * and place the markers; update the Info Panel; send every change in one packet.
+     */
     private void renderTick(World world, Ref<EntityStore> ref) {
         try {
             Store<EntityStore> store = world.getEntityStore().getStore();
@@ -1012,7 +1046,7 @@ public final class DynamicMinimapSession {
                     this.caveRedrawPending = false; // The new world's first render is forced anyway.
                     this.caveTracker.reset(); // Cave Map starts on the surface in the new world.
                     this.trackedCaveView = null;
-                    this.lastCaveCheckMs = 0L; // Re-read cave mode immediately in the new world.
+                    this.lastCaveCheckMs = 0L; // Check for a cave straight away in the new world.
                     this.cachedMarkers = new ArrayList<>();
                     this.cachedWorldMapMarkers = List.of();
                     this.emptyWorldMapScans = 0;
@@ -1045,7 +1079,7 @@ public final class DynamicMinimapSession {
             // PlayerRef's language. One string comparison per tick (usually the same object) spots
             // it, and the HUD's headings, letters and readouts are switched in place.
             String language = this.playerRef.getLanguage();
-            if (!java.util.Objects.equals(language, this.hudLanguage)) this.applyLanguage(language);
+            if (!Objects.equals(language, this.hudLanguage)) this.applyLanguage(language);
 
             if (this.settings.textureResolution != this.builtTextureResolution) {
                 this.builtTextureResolution = this.settings.textureResolution;
@@ -1080,14 +1114,14 @@ public final class DynamicMinimapSession {
 
             // Layout settings: each HUD setter returns at once when its value is unchanged, and
             // queues one layout rebuild (applyPendingLayout below) when it did change.
-            DynamicMinimapSetting s = this.settings;
-            this.hud.setInterfaceScale(s.interfaceScalePercent);
-            this.hud.setInfoPanelEnabled(s.infoPanelEnabled);
-            this.hud.setLayoutPosition(s.hudPositionX, s.hudPositionY, s.infoPanelPosition);
-            this.hud.setInfoTextAlignment(s.infoPanelTextAlignment);
-            this.hud.setInfoVisibility(s.showCoordinates, s.showCompass, s.showClock, s.showBiome, s.showLocalTime);
-            this.hud.setPanelFontSizes(s.fontTitle, s.fontHeadings, s.fontValues);
-            this.hud.setArrowSize(s.markerArrow);
+            DynamicMinimapSetting settings = this.settings;
+            this.hud.setInterfaceScale(settings.interfaceScalePercent);
+            this.hud.setInfoPanelEnabled(settings.infoPanelEnabled);
+            this.hud.setLayoutPosition(settings.hudPositionX, settings.hudPositionY, settings.infoPanelPosition);
+            this.hud.setInfoTextAlignment(settings.infoPanelTextAlignment);
+            this.hud.setInfoVisibility(settings.showCoordinates, settings.showCompass, settings.showClock, settings.showBiome, settings.showLocalTime);
+            this.hud.setPanelFontSizes(settings.fontTitle, settings.fontHeadings, settings.fontValues);
+            this.hud.setArrowSize(settings.markerArrow);
 
             long now = System.currentTimeMillis();
             // Cave Map (DapperMap's own cave view while underground), checked at most every
@@ -1098,15 +1132,15 @@ public final class DynamicMinimapSession {
             if (now - this.lastCaveCheckMs >= CAVE_CHECK_MS) {
                 this.lastCaveCheckMs = now;
                 // BetterMap's cave colours when its integration is on (null if they can't be read).
-                boolean palette = this.settings.betterMapEnabled && BetterMapIntegration.cavePalette() != null;
-                this.trackedCaveView = this.caveTracker.update(world, x, y, z, this.settings, palette);
+                boolean useBetterMapPalette = this.settings.betterMapEnabled && BetterMapIntegration.cavePalette() != null;
+                this.trackedCaveView = this.caveTracker.update(world, x, y, z, this.settings, useBetterMapPalette);
             } else if (this.settings.caveMap && this.trackedCaveView != null) {
                 // Between checks: a zoom, shape, rotation or resolution change applies at once, so
                 // the first redraw already covers the right area (settings only, no world reads).
                 this.trackedCaveView = this.caveTracker.refresh(this.settings);
             }
             DynamicCaveRenderer.View caveView = this.settings.caveMap ? this.trackedCaveView : null;
-            boolean caveChanged = !java.util.Objects.equals(caveView, this.lastCaveView);
+            boolean caveChanged = !Objects.equals(caveView, this.lastCaveView);
             if (caveChanged) {
                 // Surface map <-> Cave Map (not just a new reference height or zoom inside a cave).
                 boolean sourceSwitched = (caveView == null) != (this.lastCaveView == null);
@@ -1196,7 +1230,7 @@ public final class DynamicMinimapSession {
                 this.cachedMarkers = new ArrayList<>();
             }
 
-            int mapRotationBucket = this.settings.rotationMode == 1
+            int mapRotationBucket = this.settings.isPlayerUp()
                     ? DynamicMinimapRenderer.rotationBucketForYaw(yaw)
                     : 0;
 
@@ -1234,7 +1268,7 @@ public final class DynamicMinimapSession {
             }
 
             boolean noBuffer = Double.isNaN(this.bufferCenterX);
-            double recenterFraction = this.settings.rotationMode == 1 ? 0.35D : 0.8D;
+            double recenterFraction = this.settings.isPlayerUp() ? 0.35D : 0.8D;
             // Cave Map draws only the area the HUD shows plus a margin: recenter before the
             // player gets three quarters of the way across that margin.
             double caveRecenter = caveView != null ? caveView.marginBlocks() * 0.75D : Double.MAX_VALUE;
@@ -1290,7 +1324,7 @@ public final class DynamicMinimapSession {
             this.hud.flushPendingVisuals(this.settings.updateSpeed);
             this.pushPreview(world, now); // Live settings preview, when a settings page is open.
             // Player-up: keep the fast cadence while a rotation or a sharpen is still due.
-            this.rotationCatchUp = this.settings.rotationMode == 1
+            this.rotationCatchUp = this.settings.isPlayerUp()
                     && (mapRotationBucket != this.lastMapRotationBucket || this.displayedRotationReduced
                     || this.renderBusy("rotation"));
         } catch (Throwable failure) {
@@ -1333,6 +1367,10 @@ public final class DynamicMinimapSession {
         return terrainPath.substring(0, slot) + "-compass" + terrainPath.substring(slot);
     }
 
+    /**
+     * Builds the HUD when there is none, waiting (by returning) until its images have been drawn off
+     * the world thread. For an existing HUD, applies shape and zoom changes.
+     */
     private void ensureHud(World world) {
         if (this.hud != null
                 && this.hud.isShown()) {
@@ -1365,11 +1403,11 @@ public final class DynamicMinimapSession {
 
             // One consistent snapshot builds the HUD and records what it was built with, so a
             // settings refresh landing mid-build is picked up on the next tick, never lost.
-            DynamicMinimapSetting snap = this.settings.copy();
+            DynamicMinimapSetting snapshot = this.settings.copy();
             // Render the frame/bezel overlay on the render pool first, so building the HUD
             // never rasterises it on the world thread. One failed/rejected attempt falls
             // through to the inline render in deliverStaticAssets rather than blocking forever.
-            if (!this.overlayPrepareFellBack && !DynamicMinimapHud.initialOverlayReady(snap)) {
+            if (!this.overlayPrepareFellBack && !DynamicMinimapHud.initialOverlayReady(snapshot)) {
                 if (this.overlayPrepareQueued.compareAndSet(false, true)) {
                     if (this.overlayPrepareAttempted) {
                         this.overlayPrepareQueued.set(false);
@@ -1378,7 +1416,7 @@ public final class DynamicMinimapSession {
                         // Only an accepted job counts as the attempt: a saturated pool is retried
                         // next tick instead of falling back to drawing on the world thread.
                         if (renderAsync(() -> {
-                            try { DynamicMinimapHud.prepareInitialOverlay(snap); }
+                            try { DynamicMinimapHud.prepareInitialOverlay(snapshot); }
                             catch (RuntimeException ignored) { }
                             finally { this.overlayPrepareQueued.set(false); }
                         })) this.overlayPrepareAttempted = true;
@@ -1391,13 +1429,13 @@ public final class DynamicMinimapSession {
             }
             this.overlayPrepareAttempted = false;
             this.overlayPrepareFellBack = false;
-            this.hud = new DynamicMinimapHud(this.playerRef, snap, work -> executeDelivery(world, "overlay delivery", work),
+            this.hud = new DynamicMinimapHud(this.playerRef, snapshot, work -> executeDelivery(world, "overlay delivery", work),
                     () -> this.running && this.settings.enabled);
-            this.builtSize = snap.sizePixels;
-            this.builtShape = snap.shape;
-            this.builtZoom = snap.zoomBlocks;
-            this.builtTextureResolution = snap.textureResolution;
-            this.builtCompassMarkings = snap.compassMarkings();
+            this.builtSize = snapshot.sizePixels;
+            this.builtShape = snapshot.shape;
+            this.builtZoom = snapshot.zoomBlocks;
+            this.builtTextureResolution = snapshot.textureResolution;
+            this.builtCompassMarkings = snapshot.compassMarkings();
             this.builtRotationMode = -1;
             this.lastMapRotationBucket = -1;
             this.dropShownTerrain();
@@ -1410,7 +1448,7 @@ public final class DynamicMinimapSession {
             this.lastSelfBucket = -1;
             // Readouts in the player's current language, read again whenever the HUD is rebuilt.
             this.hudLanguage = this.playerRef.getLanguage();
-            this.readouts.setLang(dev.scyphoz.dappermap.util.DapperMapUtil.Lang.of(this.hudLanguage));
+            this.readouts.setLang(DapperMapUtil.Lang.of(this.hudLanguage));
             this.readouts.clear();
         }
 
@@ -1423,18 +1461,19 @@ public final class DynamicMinimapSession {
      */
     private void applyLanguage(String language) {
         this.hudLanguage = language;
-        var lang = dev.scyphoz.dappermap.util.DapperMapUtil.Lang.of(language);
+        var lang = DapperMapUtil.Lang.of(language);
         this.readouts.setLang(lang);
         this.readouts.clear();
         this.hud.setText(DynamicMinimapRenderer.HudText.of(lang));
     }
 
+    /** Turns the compass ring to the heading shown (north-up maps keep it at north). */
     private void updateRotatingFrame(int rotationBucket) {
         if (this.hud == null || !this.hud.isShown()) {
             return;
         }
 
-        int bucket = this.settings.rotationMode == 1 ? rotationBucket : 0;
+        int bucket = this.settings.isPlayerUp() ? rotationBucket : 0;
         double angle = DynamicMinimapRenderer.bucketAngle(bucket);
         this.hud.setFrameAngle(angle);
     }
@@ -1448,11 +1487,11 @@ public final class DynamicMinimapSession {
     private void updateSelfArrow(double yaw) {
         if (Double.isNaN(yaw) || this.hud == null) return;
         // Player-up mode: the world rotates, so the locator always points up.
-        int bucket = this.settings.rotationMode == 1 ? 0 : DynamicMinimapRenderer.selfArrowBucket(yaw);
+        int bucket = this.settings.isPlayerUp() ? 0 : DynamicMinimapRenderer.selfArrowBucket(yaw);
         if (bucket == this.lastSelfBucket) {
             // Idle heading: trickle the remaining locator images to the client (two per tick)
             // so a first turn to a new heading never waits for an upload.
-            if (this.settings.rotationMode != 1) this.presendSelfArrows(2);
+            if (!this.settings.isPlayerUp()) this.presendSelfArrows(2);
             return;
         }
         this.lastHeadingChangeMs = System.currentTimeMillis();
@@ -1464,7 +1503,7 @@ public final class DynamicMinimapSession {
             submitRender("self", () -> DynamicMinimapHud.rememberArrowHashes(DynamicMinimapRenderer.selfArrows(colours)));
             return;
         }
-        String path = "UI/DapperMap/self-" + this.slug + "-" + colours.arrowKey() + "-" + bucket + ".png";
+        String path = DynamicMinimapHud.selfArrowPath(this.slug, colours, bucket);
         if (!this.selfArrowDelivered[bucket]) {
             if (!DynamicAssetPublisher.deliverShared(this.playerRef, path, arrows[bucket])) return;
             this.selfArrowDelivered[bucket] = true;
@@ -1481,7 +1520,7 @@ public final class DynamicMinimapSession {
         if (arrows == null) return;
         for (int bucket = 0; bucket < SELF_BUCKETS && budget > 0; bucket++) {
             if (this.selfArrowDelivered[bucket]) continue;
-            String path = "UI/DapperMap/self-" + this.slug + "-" + colours.arrowKey() + "-" + bucket + ".png";
+            String path = DynamicMinimapHud.selfArrowPath(this.slug, colours, bucket);
             if (!DynamicAssetPublisher.deliverShared(this.playerRef, path, arrows[bucket])) return;
             this.selfArrowDelivered[bucket] = true;
             budget--;
@@ -1489,7 +1528,7 @@ public final class DynamicMinimapSession {
         if (budget > 0) this.selfArrowsComplete = true; // Loop finished with budget left: all sent.
     }
 
-    /** Probe map-image changes on the render pool so cave lookups and image hashing
+    /** Probe map-image changes on the render pool so image lookups and hashing
      * do not hold up world ticks. Only the latest matching buffer can request a redraw. */
     private void scheduleSignatureCheck(World world, double centerX, double centerZ,
                                         DynamicCaveRenderer.View caveView) {
@@ -1512,7 +1551,7 @@ public final class DynamicMinimapSession {
             if (probe == null || !DynamicMinimapRenderer.chunksChanged(shown, probe)
                     || !this.canRenderHud(probeHud)) return;
             // Baseline for later probes: the shown hashes with this probe's present images on top,
-            // so the same change never requests a second redraw (as lastSignature did), and an
+            // so the same change never requests a second redraw, and an
             // image that is removed and comes back unchanged is still no change.
             long[] baseline = shown == null || shown.length != probe.length ? probe.clone() : shown.clone();
             if (baseline != probe) for (int i = 0; i < probe.length; i++) if (probe[i] != 0L) baseline[i] = probe[i];
@@ -1522,13 +1561,18 @@ public final class DynamicMinimapSession {
                         || this.shownChunkHashes != shown // A newer terrain was shown meanwhile.
                         || Double.compare(centerX, this.bufferCenterX) != 0
                         || Double.compare(centerZ, this.bufferCenterZ) != 0
-                        || !java.util.Objects.equals(caveView, this.lastCaveView)) return;
+                        || !Objects.equals(caveView, this.lastCaveView)) return;
                 this.shownChunkHashes = baseline;
                 this.signatureChangedPending = true;
             });
         });
     }
 
+    /**
+     * Draws new terrain on the render pool, then shows it from the world thread. The result is
+     * thrown away if the player's settings, world or cave view changed meanwhile. False when a
+     * render is already under way or the pool is full.
+     */
     private boolean scheduleTerrainRender(
             World world,
             double centerX,
@@ -1540,7 +1584,7 @@ public final class DynamicMinimapSession {
         long sequence = this.renderSequence.incrementAndGet();
         DynamicMinimapSetting renderSettings = this.settings.copy();
         DynamicMinimapHud renderHud = this.hud;
-        int rotationBucket = renderSettings.rotationMode == 1
+        int rotationBucket = renderSettings.isPlayerUp()
                 ? DynamicMinimapRenderer.rotationBucketForYaw(yaw)
                 : 0;
         double mapAngle = DynamicMinimapRenderer.bucketAngle(rotationBucket);
@@ -1548,7 +1592,7 @@ public final class DynamicMinimapSession {
         return submitRender("terrain", () -> {
             if (!this.canRenderHud(renderHud)) return;
 
-            boolean playerUp = renderSettings.rotationMode == 1;
+            boolean playerUp = renderSettings.isPlayerUp();
             // Player-up maps rotate the stitched image directly, so no north-up PNG is encoded
             // (and decoded again) unless the player is facing exactly north.
             DynamicMinimapRenderer.Terrain terrain =
@@ -1590,7 +1634,7 @@ public final class DynamicMinimapSession {
             long[] renderHashes = terrain.chunkHashes();
             executeDelivery(world, "terrain delivery", () -> {
                 if (!this.canRenderHud(renderHud)
-                        || !java.util.Objects.equals(caveView, this.lastCaveView)
+                        || !Objects.equals(caveView, this.lastCaveView)
                         || sequence <= this.deliveredSequence
                         || !this.frameMatches(renderSettings)) {
                     return;
@@ -1741,6 +1785,10 @@ public final class DynamicMinimapSession {
         this.projectCachedMarkers(pixelsPerBlock, bufferPixels, Double.NaN);
     }
 
+    /**
+     * How far to slide the terrain so the player's position right now is centred: they may have
+     * moved while it was drawn. Uses the image's own centre when the player can't be read.
+     */
     private int[] currentPan(
             World world,
             double centerX,
@@ -1842,7 +1890,7 @@ public final class DynamicMinimapSession {
                 // A provider that never returns must not stop this player's markers for good.
                 this.worldMapPass = null;
                 DapperMapUtil.logFailure("world-map marker scan",
-                        new java.util.concurrent.TimeoutException("marker pass still running after 30 s"));
+                        new TimeoutException("marker pass still running after 30 s"));
             }
             // 2. Start the next pass when due. Providers run off the world thread (Hytale runs
             // them on its world-map thread); back off while the markers stay the same (a teleport
@@ -1894,10 +1942,10 @@ public final class DynamicMinimapSession {
      * alert again if they return. Costs one null check per marker while none has an alert.
      */
     private void updateAlerts(List<DynamicMinimapMarker> markers, long now) {
-        java.util.Set<String> present = null;
+        Set<String> present = null;
         for (DynamicMinimapMarker marker : markers) {
             if (marker.alertId == null) continue;
-            if (present == null) present = new java.util.HashSet<>();
+            if (present == null) present = new HashSet<>();
             present.add(marker.alertId);
             this.alertStarts.putIfAbsent(marker.alertId, now);
         }
@@ -1977,13 +2025,10 @@ public final class DynamicMinimapSession {
             if (edgeFree == 0 && mapFree == 0) break;
             if (marker.clampToEdge ? edgeFree == 0 : mapFree == 0) continue; // Layer full: skip its icon work.
 
-            double dx =
-                    (marker.x - this.bufferCenterX) * pixelsPerBlock;
-            double dz =
-                    (marker.z - this.bufferCenterZ) * pixelsPerBlock;
-
-            double markerX = dx * cos - dz * sin + (double)bufferPixels / 2.0D;
-            double markerZ = dx * sin + dz * cos + (double)bufferPixels / 2.0D;
+            // Edge markers are placed in the viewport, all others in the terrain buffer (which pans).
+            double[] position = marker.clampToEdge ? this.viewportPosition(marker, pixelsPerBlock, cos, sin)
+                    : this.bufferPosition(marker, pixelsPerBlock, bufferPixels, cos, sin);
+            double markerX = position[0], markerZ = position[1];
 
             // Creature and player icons arrive already sized for the map (markerSize); dots and
             // world-map, BetterMap and death markers are sized for 220 px and grow with the map here.
@@ -1998,23 +2043,14 @@ public final class DynamicMinimapSession {
             boolean alertOn = this.pulseOn && this.alerting(marker, projectionTime);
 
             if (marker.clampToEdge) {
-                // Edge bearings belong to the viewport, not the stitched map's
-                // integer pan offset or its changing buffer center.
-                double playerX = Double.isNaN(this.lastObservedX) ? this.bufferCenterX : this.lastObservedX;
-                double playerZ = Double.isNaN(this.lastObservedZ) ? this.bufferCenterZ : this.lastObservedZ;
-                double relativeX = (marker.x - playerX) * pixelsPerBlock;
-                double relativeZ = (marker.z - playerZ) * pixelsPerBlock;
-                double center = this.settings.sizePixels / 2.0;
-                double visibleX = center + relativeX * cos - relativeZ * sin;
-                double visibleZ = center + relativeX * sin + relativeZ * cos;
-                double[] clamped = this.clampMarkerToVisibleMap(visibleX, visibleZ, size);
-                boolean outside = Math.abs(clamped[0] - visibleX) > 0.001
-                        || Math.abs(clamped[1] - visibleZ) > 0.001;
+                double[] clamped = this.clampMarkerToVisibleMap(markerX, markerZ, size);
+                boolean outside = Math.abs(clamped[0] - markerX) > 0.001
+                        || Math.abs(clamped[1] - markerZ) > 0.001;
                 double[] stable = this.edgeTracker.update(marker, clamped[0], clamped[1], outside,
                         this.settings.sizePixels, this.settings.shape, size, projectionTime);
                 // Only a held (previous) position needs re-clamping; a fresh one is already clamped.
-                if (outside && (stable[0] != clamped[0] || stable[1] != clamped[1])) stable = EdgeTracker.clamp(this.settings, stable[0], stable[1], size,
-                        DynamicMinimapRenderer.bucketAngle(Math.max(0, this.lastMapRotationBucket)));
+                if (outside && (stable[0] != clamped[0] || stable[1] != clamped[1]))
+                    stable = this.clampMarkerToVisibleMap(stable[0], stable[1], size);
                 markerX = stable[0];
                 markerZ = stable[1];
             } else if (markerX < 0.0D
@@ -2054,14 +2090,9 @@ public final class DynamicMinimapSession {
         }
 
         this.hud.setMarkers(slots);
-        java.util.Arrays.fill(slots, null); // Don't hold marker objects until the next projection.
+        Arrays.fill(slots, null); // Don't hold marker objects until the next projection.
     }
 
-    /**
-     * Clamp an edge-tracked marker in visible minimap coordinates. Markers that
-     * are already inside remain untouched and therefore behave exactly like
-     * ordinary position markers once the player gets close enough.
-     */
     /** Marker Size percentage for a marker's group: creatures, players, or map markers (Hytale and BetterMap). */
     private int markerSizePercent(DynamicMinimapMarker marker) {
         if (marker.player) return this.settings.markerPlayers;
@@ -2069,6 +2100,33 @@ public final class DynamicMinimapSession {
         return this.settings.markerMap; // Hytale world-map (incl. death, spawn, imageless dots) and BetterMap markers.
     }
 
+    /**
+     * An edge marker's place on the visible map, before it is held inside the edge. Measured from the
+     * player, not the terrain buffer, so its bearing ignores the buffer's whole-pixel pan and centre.
+     */
+    private double[] viewportPosition(DynamicMinimapMarker marker, double pixelsPerBlock, double cos, double sin) {
+        return rotated(marker, Double.isNaN(this.lastObservedX) ? this.bufferCenterX : this.lastObservedX,
+                Double.isNaN(this.lastObservedZ) ? this.bufferCenterZ : this.lastObservedZ,
+                pixelsPerBlock, this.settings.sizePixels / 2.0D, cos, sin);
+    }
+
+    /** Any other marker's place in the terrain buffer, which it pans with. */
+    private double[] bufferPosition(DynamicMinimapMarker marker, double pixelsPerBlock, int bufferPixels, double cos, double sin) {
+        return rotated(marker, this.bufferCenterX, this.bufferCenterZ, pixelsPerBlock, bufferPixels / 2.0D, cos, sin);
+    }
+
+    /** A marker's position in pixels: its distance from (centreX, centreZ), turned by the map angle, around {@code half}. */
+    private static double[] rotated(DynamicMinimapMarker marker, double centreX, double centreZ, double pixelsPerBlock,
+                                    double half, double cos, double sin) {
+        double dx = (marker.x - centreX) * pixelsPerBlock, dz = (marker.z - centreZ) * pixelsPerBlock;
+        return new double[]{dx * cos - dz * sin + half, dx * sin + dz * cos + half};
+    }
+
+    /**
+     * Clamp an edge-tracked marker in visible minimap coordinates. Markers that
+     * are already inside remain untouched and therefore behave exactly like
+     * ordinary position markers once the player gets close enough.
+     */
     private double[] clampMarkerToVisibleMap(double x, double z, int markerSize) {
         return EdgeTracker.clamp(this.settings, x, z, markerSize,
                 DynamicMinimapRenderer.bucketAngle(Math.max(0, this.lastMapRotationBucket)));
@@ -2081,7 +2139,7 @@ public final class DynamicMinimapSession {
      * accepted bucket until the new rotated terrain has actually been delivered.
      */
     private double acceptedMapAngle(double yaw) {
-        if (this.settings.rotationMode != 1) {
+        if (!this.settings.isPlayerUp()) {
             return 0.0D;
         }
 
@@ -2119,16 +2177,18 @@ public final class DynamicMinimapSession {
         return Math.floorMod((int)Math.round(Math.toDegrees(DynamicMinimapRenderer.screenAngleForYaw(yaw))), 360);
     }
 
+    /** "45°  NE": degrees and the nearest of eight directions. */
     private static String compassText(double yaw, String[] directions) {
         if (Double.isNaN(yaw)) {
             return "—°  ?";
         } else {
             int degrees = bearingDegrees(yaw);
-            int index = (int)Math.floor(((double)degrees + (double)22.5F) / (double)45.0F) & 7;
+            int index = (int)Math.floor((degrees + 22.5D) / 45.0D) & 7;
             return degrees + "°  " + directions[index];
         }
     }
 
+    /** The world time readout, from Hytale's clock or, without one, from the world's tick count. */
     private static String clockText(World world, boolean twentyFourHour, ReadoutCache cache) {
         WorldTimeResource worldTime = getWorldTime(world);
         if (worldTime != null) {
@@ -2144,13 +2204,14 @@ public final class DynamicMinimapSession {
         long cycleTicks = Math.max(1L, (long)(daySeconds + nightSeconds) * 20L);
         long tickOfDay = Math.floorMod(world.getTick(), cycleTicks);
         double dayFraction = (double)tickOfDay / (double)cycleTicks;
-        int minutes = (int)Math.floor(dayFraction * (double)24.0F * (double)60.0F);
+        int minutes = (int)Math.floor(dayFraction * 24.0D * 60.0D);
         int hour = (minutes / 60 + 6) % 24;
         int minute = minutes % 60;
         boolean isDay = tickOfDay < (long)daySeconds * 20L;
         return cache.clock(hour, minute, isDay, twentyFourHour);
     }
 
+    /** Hytale's clock for a world, or null. */
     private static WorldTimeResource getWorldTime(World world) {
         try {
             TimeModule timeModule = TimeModule.get();
@@ -2160,6 +2221,7 @@ public final class DynamicMinimapSession {
         }
     }
 
+    /** True between Hytale's sunrise and sunset. */
     private static boolean isSunlit(int secondsOfDay) {
         int sunrise = WorldTimeResource.SUNRISE_SECONDS;
         int sunset = sunrise + WorldTimeResource.DAYTIME_SECONDS;
@@ -2168,7 +2230,7 @@ public final class DynamicMinimapSession {
 
     /** "DAY  3:45 PM" / "NIGHT  21:10" in the readout language (keys hud.clock.*). */
     private static String formatClock(int hour, int minute, boolean isDay, boolean twentyFourHour,
-                                      dev.scyphoz.dappermap.util.DapperMapUtil.Lang lang) {
+                                      DapperMapUtil.Lang lang) {
         return lang.format("hud.clock.line", "{day}  {time}", "day",
                 isDay ? lang.get("hud.clock.day", "DAY") : lang.get("hud.clock.night", "NIGHT"),
                 "time", clockBody(hour, minute, twentyFourHour, lang));
@@ -2176,7 +2238,7 @@ public final class DynamicMinimapSession {
 
     /** "3:45 PM" / "21:10": a time of day in the player's clock format and language. */
     private static String clockBody(int hour, int minute, boolean twentyFourHour,
-                                    dev.scyphoz.dappermap.util.DapperMapUtil.Lang lang) {
+                                    DapperMapUtil.Lang lang) {
         String body;
         if (twentyFourHour) {
             body = twoDigits(hour) + ":" + twoDigits(minute);
@@ -2198,8 +2260,8 @@ public final class DynamicMinimapSession {
      * The region's offset (daylight saving included) is applied but not shown.
      */
     private static String formatLocalTime(long epochMs, int zoneIndex, boolean twentyFourHour,
-                                          dev.scyphoz.dappermap.util.DapperMapUtil.Lang lang) {
-        int offset = dev.scyphoz.dappermap.util.DapperMapUtil.LocalTimeZones.offsetSeconds(zoneIndex, epochMs);
+                                          DapperMapUtil.Lang lang) {
+        int offset = DapperMapUtil.LocalTimeZones.offsetSeconds(zoneIndex, epochMs);
         // Local minute of the day from the UTC instant plus the region's current offset.
         int minuteOfDay = (int) Math.floorMod(Math.floorDiv(epochMs, 60_000L) + offset / 60, 1440L);
         return clockBody(minuteOfDay / 60, minuteOfDay % 60, twentyFourHour, lang);
@@ -2210,7 +2272,7 @@ public final class DynamicMinimapSession {
     /** Readouts change only at displayed precision, with no periodic refresh penalty. */
     static final class ReadoutCache {
         private int x, y, z, degrees, hour, minute;
-        private boolean day, format;
+        private boolean day, twentyFourHour;
         private String coords, compass, clock, rawBiome, biome, localTime;
         /** Local Time inputs last formatted: UTC minute, region index and clock format. */
         private long localMinute = Long.MIN_VALUE;
@@ -2219,36 +2281,40 @@ public final class DynamicMinimapSession {
         /** Region readout inputs last seen (zone, region, biome ids; compared by identity first). */
         private String lastZone, lastRegion;
         /** Readout language and its bearing abbreviations (set when the HUD is built). */
-        private dev.scyphoz.dappermap.util.DapperMapUtil.Lang lang = dev.scyphoz.dappermap.util.DapperMapUtil.Lang.of((String) null);
+        private DapperMapUtil.Lang lang = DapperMapUtil.Lang.of((String) null);
         private String[] directions = COMPASS_DIRECTIONS;
 
-        void setLang(dev.scyphoz.dappermap.util.DapperMapUtil.Lang lang) {
+        /** Changes the language of the direction names. */
+        void setLang(DapperMapUtil.Lang lang) {
             this.lang = lang;
             String[] out = new String[COMPASS_DIRECTIONS.length];
             for (int i = 0; i < out.length; i++) out[i] = lang.get(COMPASS_DIRECTION_KEYS[i], COMPASS_DIRECTIONS[i]);
             this.directions = out;
         }
-        String coords(double px, double py, double pz) {
-            int nx = (int)Math.floor(px), ny = (int)Math.floor(py), nz = (int)Math.floor(pz);
-            if (coords == null || nx != x || ny != y || nz != z) {
-                x = nx; y = ny; z = nz; coords = coordsText(px, py, pz);
+        /** Coordinates text, rebuilt only when the player enters another block. */
+        String coords(double playerX, double playerY, double playerZ) {
+            int blockX = (int)Math.floor(playerX), blockY = (int)Math.floor(playerY), blockZ = (int)Math.floor(playerZ);
+            if (coords == null || blockX != x || blockY != y || blockZ != z) {
+                x = blockX; y = blockY; z = blockZ; coords = coordsText(playerX, playerY, playerZ);
             }
             return coords;
         }
+        /** Bearing text, rebuilt only when the whole degree changes. */
         String compass(double yaw) {
             int next = Double.isNaN(yaw) ? -1 : bearingDegrees(yaw);
             if (compass == null || degrees != next) { degrees = next; compass = compassText(yaw, this.directions); }
             return compass;
         }
-        String clock(int nh, int nm, boolean nd, boolean nf) {
-            if (clock == null || nh != hour || nm != minute || nd != day || nf != format) {
-                hour = nh; minute = nm; day = nd; format = nf; clock = formatClock(nh, nm, nd, nf, this.lang);
+        /** World time text, rebuilt only when the minute, day or night, or format changes. */
+        String clock(int newHour, int newMinute, boolean newIsDay, boolean new24Hour) {
+            if (clock == null || newHour != hour || newMinute != minute || newIsDay != day || new24Hour != twentyFourHour) {
+                hour = newHour; minute = newMinute; day = newIsDay; twentyFourHour = new24Hour; clock = formatClock(newHour, newMinute, newIsDay, new24Hour, this.lang);
             }
             return clock;
         }
         /**
          * Region readout: Hytale's translated region name (as its world map and zone banners show
-         * it), else the zone name, else the biome name as before (worlds without zones). Recomputed
+         * it), else the zone name, else the biome name (worlds without zones). Recomputed
          * only when the player's zone, region or biome changes.
          */
         String region(PlayerRef playerRef) {
@@ -2262,8 +2328,8 @@ public final class DynamicMinimapSession {
                     raw = tracker.getCurrentBiomeName();
                 }
             } catch (RuntimeException | LinkageError ignored) { } // Never let the readout stop the HUD flush.
-            if (biome != null && java.util.Objects.equals(zone, lastZone) && java.util.Objects.equals(region, lastRegion)
-                    && java.util.Objects.equals(raw, rawBiome)) return biome;
+            if (biome != null && Objects.equals(zone, lastZone) && Objects.equals(region, lastRegion)
+                    && Objects.equals(raw, rawBiome)) return biome;
             lastZone = zone; lastRegion = region; rawBiome = raw;
             String label = region == null || region.isEmpty() ? null : this.lang.raw("server.map.region." + region);
             if (label == null && zone != null && !zone.isEmpty()) label = this.lang.raw("server.map.zone." + zone);
@@ -2277,17 +2343,18 @@ public final class DynamicMinimapSession {
          * any daylight-saving change can only alter on a UTC minute boundary: between them this is
          * one division and three comparisons, with no timezone lookup or allocation.
          */
-        String localTime(long nowMs, int zone, boolean format) {
+        String localTime(long nowMs, int zone, boolean twentyFourHour) {
             long minute = Math.floorDiv(nowMs, 60_000L);
-            if (localTime == null || minute != localMinute || zone != localZone || format != localFormat) {
-                localMinute = minute; localZone = zone; localFormat = format;
-                localTime = formatLocalTime(nowMs, zone, format, this.lang);
+            if (localTime == null || minute != localMinute || zone != localZone || twentyFourHour != localFormat) {
+                localMinute = minute; localZone = zone; localFormat = twentyFourHour;
+                localTime = formatLocalTime(nowMs, zone, twentyFourHour, this.lang);
             }
             return localTime;
         }
         void clear() { coords = compass = clock = biome = rawBiome = lastZone = lastRegion = localTime = null; }
     }
 
+    /** "drifting_plains" to "Drifting Plains". */
     private static String prettyName(String raw) {
         if (raw != null && !raw.isBlank()) {
             String text = raw.replace('_', ' ').replace('-', ' ').trim();
@@ -2318,7 +2385,11 @@ public final class DynamicMinimapSession {
 
     /** Small edge movements do not need another client anchor update. */
     static final class EdgeTracker {
-        private final java.util.Map<DynamicMinimapMarker, Position> positions = new java.util.HashMap<>();
+        private final Map<DynamicMinimapMarker, Position> positions = new HashMap<>();
+        /**
+         * Where to draw an edge marker. One held at the edge stays put until it has moved 2 units
+         * and 0.2 s have passed, so markers don't jitter along the edge.
+         */
         double[] update(DynamicMinimapMarker key, double x, double z, boolean outside,
                         int mapSize, int shape, int iconSize, long now) {
             if (!outside) {
@@ -2409,11 +2480,11 @@ public final class DynamicMinimapSession {
          * One flat comparator: the same order as the former comparingInt/thenComparing chain.
          */
         private static Comparator<DynamicMinimapMarker> comparator(double x, double z) {
-            return (a, b) -> {
-                int ra = rank(a), rb = rank(b);
-                if (ra != rb) return Integer.compare(ra, rb);
-                double ax = a.x - x, az = a.z - z, bx = b.x - x, bz = b.z - z;
-                return Double.compare(ax * ax + az * az, bx * bx + bz * bz);
+            return (first, second) -> {
+                int firstRank = rank(first), secondRank = rank(second);
+                if (firstRank != secondRank) return Integer.compare(firstRank, secondRank);
+                double firstX = first.x - x, firstZ = first.z - z, secondX = second.x - x, secondZ = second.z - z;
+                return Double.compare(firstX * firstX + firstZ * firstZ, secondX * secondX + secondZ * secondZ);
             };
         }
 
@@ -2426,6 +2497,10 @@ public final class DynamicMinimapSession {
             return style * 2 + (marker.player ? 0 : 1);
         }
 
+        /**
+         * Every marker in drawing order. Lists are sorted again only when their markers changed or
+         * the map was centred elsewhere.
+         */
         List<DynamicMinimapMarker> get(List<DynamicMinimapMarker> snapshot,
                                        List<DynamicMinimapMarker> nativeMarkers,
                                        double x, double z) {
@@ -2469,15 +2544,15 @@ public final class DynamicMinimapSession {
             return ordered;
         }
 
-        private static final class SegmentedMarkers extends java.util.AbstractList<DynamicMinimapMarker>
-                implements java.util.RandomAccess {
+        private static final class SegmentedMarkers extends AbstractList<DynamicMinimapMarker>
+                implements RandomAccess {
             private final List<DynamicMinimapMarker> moving, integrations;
             SegmentedMarkers(List<DynamicMinimapMarker> moving, List<DynamicMinimapMarker> integrations) {
                 this.moving = moving; this.integrations = integrations;
             }
             @Override public int size() { return moving.size() + integrations.size(); }
             @Override public DynamicMinimapMarker get(int index) {
-                java.util.Objects.checkIndex(index, size());
+                Objects.checkIndex(index, size());
                 if (index < integrations.size()) return integrations.get(index);
                 return moving.get(index - integrations.size());
             }

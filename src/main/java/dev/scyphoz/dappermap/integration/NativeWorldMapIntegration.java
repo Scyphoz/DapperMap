@@ -9,18 +9,35 @@ import com.hypixel.hytale.server.core.asset.common.CommonAssetRegistry;
 import com.hypixel.hytale.server.core.entity.entities.Player;
 import com.hypixel.hytale.server.core.universe.PlayerRef;
 import com.hypixel.hytale.server.core.universe.world.World;
+import com.hypixel.hytale.server.core.universe.world.WorldMapTracker;
 import com.hypixel.hytale.server.core.universe.world.worldmap.WorldMapManager;
 import com.hypixel.hytale.server.core.universe.world.worldmap.markers.MapMarkerOverride;
+import com.hypixel.hytale.server.core.universe.world.worldmap.markers.MapMarkerTracker;
 import com.hypixel.hytale.server.core.universe.world.worldmap.markers.MarkersCollector;
-import dev.scyphoz.dappermap.dynamic.DynamicMinimapMarker;
 import dev.scyphoz.dappermap.dynamic.DynamicAssetPublisher;
+import dev.scyphoz.dappermap.dynamic.DynamicMinimapMarker;
 import dev.scyphoz.dappermap.util.DapperMapUtil;
+
+import java.awt.Color;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.regex.Pattern;
 
 /**
  * Collects the world-map markers visible to the current player in one pass over the world's
@@ -47,7 +64,9 @@ public final class NativeWorldMapIntegration {
     /** BetterMap swaps Hytale's "personal"/"shared" waypoint providers for this one. */
     public static final String BETTERMAP_WAYPOINT_PROVIDER = "bettermap_usermarkers";
     /** A single filename, or a forward-slash relative path without "..", ending in .png. */
-    private static final java.util.regex.Pattern ICON_PATH = java.util.regex.Pattern.compile("[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\.png");
+    private static final Pattern ICON_PATH = Pattern.compile("[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\.png");
+    /** Path and cache prefix of Hytale world-map icons (BetterMap's own use "bettermap-"). */
+    private static final String WORLD_MAP_KIND = "worldmap-";
     private static final String ICON_PREFIX = "UI/WorldMap/MapMarkers/";
     private static final int MARKER_SIZE = 18;
     /** Markers Hytale flags as Major (block and objective markers with IconSize Major) are drawn a little larger. */
@@ -64,7 +83,7 @@ public final class NativeWorldMapIntegration {
     private NativeWorldMapIntegration() { }
 
     /** One marker pass in flight: the world it reads and the markers it will produce. */
-    public record Pass(World world, long startedMs, java.util.concurrent.CompletableFuture<List<DynamicMinimapMarker>> future) { }
+    public record Pass(World world, long startedMs, CompletableFuture<List<DynamicMinimapMarker>> future) { }
 
     /**
      * Starts one marker pass on DapperMap's marker thread and returns at once; the session
@@ -73,14 +92,14 @@ public final class NativeWorldMapIntegration {
      * caller (world thread), so the pass never reads the player's live settings.
      * Returns null when the marker thread's queue is full (try again on a later scan).
      */
-    public static Pass requestMarkers(World world, Player player, java.util.UUID viewer,
-                                      java.awt.Color neutral, java.awt.Color deathTint,
+    public static Pass requestMarkers(World world, Player player, UUID viewer,
+                                      Color neutral, Color deathTint,
                                       boolean includeNative, boolean betterMapWaypoints, boolean includeDeaths) {
         try {
-            return new Pass(world, System.currentTimeMillis(), java.util.concurrent.CompletableFuture.supplyAsync(
+            return new Pass(world, System.currentTimeMillis(), CompletableFuture.supplyAsync(
                     () -> getMarkers(world, player, viewer, neutral, deathTint,
                             includeNative, betterMapWaypoints, includeDeaths), PASS_EXECUTOR));
-        } catch (java.util.concurrent.RejectedExecutionException busy) {
+        } catch (RejectedExecutionException busy) {
             return null;
         }
     }
@@ -97,8 +116,8 @@ public final class NativeWorldMapIntegration {
      * @param viewer              the player's UUID (keys the blocking-provider results).
      * @param neutral             colour of markers whose image can't be used (drawn as dots).
      */
-    static List<DynamicMinimapMarker> getMarkers(World world, Player player, java.util.UUID viewer,
-                                                 java.awt.Color neutral, java.awt.Color deathTint,
+    static List<DynamicMinimapMarker> getMarkers(World world, Player player, UUID viewer,
+                                                 Color neutral, Color deathTint,
                                                  boolean includeNative, boolean betterMapWaypoints,
                                                  boolean includeDeaths) {
         List<DynamicMinimapMarker> result = new ArrayList<>();
@@ -107,15 +126,15 @@ public final class NativeWorldMapIntegration {
         // applied the same way Hytale's own collector applies them. Usually empty: no lookups then.
         Map<String, MapMarkerOverride> overrides = markerOverrides(world);
         // A marker's image after any override, normalised (null when unusable).
-        java.util.function.Function<MapMarker, String> imageOf = marker -> markerImage(overriddenImage(marker, overrides));
+        Function<MapMarker, String> imageOf = marker -> markerImage(overriddenImage(marker, overrides));
         MarkersCollector nativeCollector = collector(marker -> {
-            double mx = marker.transform.position.x, mz = marker.transform.position.z;
+            double markerX = marker.transform.position.x, markerZ = marker.transform.position.z;
             String image = imageOf.apply(marker);
             if (image == null) {
-                result.add(DynamicMinimapMarker.dot(mx, mz, neutral, 9));
+                result.add(DynamicMinimapMarker.dot(markerX, markerZ, neutral, 9));
                 return;
             }
-            result.add(withAlert(DynamicMinimapMarker.nativeWorldMap(mx, mz, image, markerTint(marker),
+            result.add(withAlert(DynamicMinimapMarker.nativeWorldMap(markerX, markerZ, image, markerTint(marker),
                     marker.iconSize == MapMarkerIconSize.Major ? MAJOR_MARKER_SIZE : MARKER_SIZE), marker));
         });
         MarkersCollector betterMapCollector = collector(marker -> {
@@ -175,7 +194,7 @@ public final class NativeWorldMapIntegration {
             // Markers without an id (rare) are told apart by image and block position.
             String id = marker.id != null ? marker.id
                     : minimap.assetPath + "@" + Math.floor(minimap.x) + "," + Math.floor(minimap.z);
-            java.awt.Color tint = alert.tint == null ? null : new java.awt.Color(DapperMapUtil.rgb(alert.tint));
+            Color tint = alert.tint == null ? null : new Color(DapperMapUtil.rgb(alert.tint));
             return minimap.withAlert(id, markerImage(alert.image), tint, durationMs);
         }
         return minimap;
@@ -186,16 +205,16 @@ public final class NativeWorldMapIntegration {
     // ---------------------------------------------------------------------------------
 
     /**
-     * WorldMapManager.markerOverrides: a ConcurrentHashMap, so it can be read from the world
-     * thread. The public getMarkerOverridesView() only works on the world map's own thread, so
+     * WorldMapManager.markerOverrides: a ConcurrentHashMap, so it can be read from the
+     * marker thread. The public getMarkerOverridesView() only works on the world map's own thread, so
      * the private field is read instead; null (no overrides applied) if it is ever renamed.
      */
-    private static final java.lang.reflect.Field OVERRIDES_FIELD = privateField(WorldMapManager.class, "markerOverrides", Map.class);
+    private static final Field OVERRIDES_FIELD = privateField(WorldMapManager.class, "markerOverrides", Map.class);
 
     /** A private field of {@code owner} made readable, or null if it is missing or no longer a {@code type}. */
-    private static java.lang.reflect.Field privateField(Class<?> owner, String name, Class<?> type) {
+    private static Field privateField(Class<?> owner, String name, Class<?> type) {
         try {
-            java.lang.reflect.Field field = owner.getDeclaredField(name);
+            Field field = owner.getDeclaredField(name);
             if (!type.isAssignableFrom(field.getType())) return null;
             field.setAccessible(true);
             return field;
@@ -241,7 +260,7 @@ public final class NativeWorldMapIntegration {
      *       (range, personal and global hide, admin override).</li>
      * </ul>
      */
-    public record PlayerMapRules(boolean none, Predicate<PlayerRef> filter, Set<java.util.UUID> radar) {
+    public record PlayerMapRules(boolean none, Predicate<PlayerRef> filter, Set<UUID> radar) {
         /** No restriction beyond DapperMap's own checks (the usual case). */
         public static final PlayerMapRules OPEN = new PlayerMapRules(false, null, null);
         private static final PlayerMapRules NONE = new PlayerMapRules(true, null, null);
@@ -260,15 +279,15 @@ public final class NativeWorldMapIntegration {
     }
 
     /** WorldMapTracker.markerTracker, which holds the viewer's map player filter (no public getter). */
-    private static final java.lang.reflect.Field MARKER_TRACKER_FIELD = privateField(
-            com.hypixel.hytale.server.core.universe.world.WorldMapTracker.class, "markerTracker",
-            com.hypixel.hytale.server.core.universe.world.worldmap.markers.MapMarkerTracker.class);
+    private static final Field MARKER_TRACKER_FIELD = privateField(
+            WorldMapTracker.class, "markerTracker",
+            MapMarkerTracker.class);
 
     /** How long a viewer's radar answer is reused (BetterMap refreshes its radar data periodically). */
     private static final long RADAR_REFRESH_MS = 1000L;
     /** A viewer's last radar answer: the world and provider asked, when, and the players it allowed. */
-    private record RadarLookup(World world, Object provider, long atMs, Set<java.util.UUID> players) { }
-    private static final Map<java.util.UUID, RadarLookup> RADAR = new ConcurrentHashMap<>();
+    private record RadarLookup(World world, Object provider, long atMs, Set<UUID> players) { }
+    private static final Map<UUID, RadarLookup> RADAR = new ConcurrentHashMap<>();
 
     /**
      * The world-map player rules for one viewer (see {@link PlayerMapRules}). World thread: called
@@ -302,7 +321,7 @@ public final class NativeWorldMapIntegration {
         try {
             var tracker = viewer.getWorldMapTracker();
             Object markers = tracker == null ? null : MARKER_TRACKER_FIELD.get(tracker);
-            return markers instanceof com.hypixel.hytale.server.core.universe.world.worldmap.markers.MapMarkerTracker
+            return markers instanceof MapMarkerTracker
                     markerTracker ? markerTracker.getPlayerMapFilter() : null;
         } catch (ReflectiveOperationException | RuntimeException unreadable) {
             return null;
@@ -313,21 +332,21 @@ public final class NativeWorldMapIntegration {
      * Players BetterMap's radar shows this viewer, read from the UUIDs in its marker ids. Cached
      * for {@link #RADAR_REFRESH_MS}; an empty set (shows nobody) when the radar fails.
      */
-    private static Set<java.util.UUID> radarPlayers(World world, Player viewer, java.util.UUID viewerId,
-                                                    WorldMapManager.MarkerProvider radar) {
+    private static Set<UUID> radarPlayers(World world, Player viewer, UUID viewerId,
+                                          WorldMapManager.MarkerProvider radar) {
         if (viewerId == null) return Set.of();
         long now = System.currentTimeMillis();
         RadarLookup last = RADAR.get(viewerId);
         if (last != null && last.world() == world && last.provider() == radar && now - last.atMs() < RADAR_REFRESH_MS) {
             return last.players();
         }
-        Set<java.util.UUID> players = new java.util.HashSet<>();
+        Set<UUID> players = new HashSet<>();
         try {
             radar.update(world, viewer, collector(marker -> {
                 String id = marker.id;
                 if (id == null || !id.startsWith(RADAR_MARKER_PREFIX)) return;
                 try {
-                    players.add(java.util.UUID.fromString(id.substring(RADAR_MARKER_PREFIX.length())));
+                    players.add(UUID.fromString(id.substring(RADAR_MARKER_PREFIX.length())));
                 } catch (IllegalArgumentException notAPlayer) {
                     // Some other id format: ignored.
                 }
@@ -352,28 +371,29 @@ public final class NativeWorldMapIntegration {
     /** How often a blocking provider is asked again (spawn points and privacy settings rarely change). */
     private static final long OFF_THREAD_REFRESH_MS = 10_000L;
     /** One daemon thread for blocking providers; at most one lookup per player and provider is in flight. */
-    private static final java.util.concurrent.ThreadPoolExecutor MARKER_EXECUTOR = markerExecutor("DapperMap-Spawn");
+    private static final ThreadPoolExecutor MARKER_EXECUTOR = markerExecutor("DapperMap-Spawn");
     /**
      * One daemon thread for marker passes (all players, one pass per player in flight). Providers
      * must already be safe off the world thread, as Hytale calls them from its world-map thread;
      * this thread adds at most one more reader. Since 0.8.0-pre.5 the block-marker provider
      * (map markers placed on blocks) reads BlockMapMarkersResource under its own lock,
-     * so those markers no longer risk a failed read (and a skipped pass) while the world edits them.
+     * so those markers never risk a failed read (and a skipped pass) while the world edits them.
      */
-    private static final java.util.concurrent.ThreadPoolExecutor PASS_EXECUTOR = markerExecutor("DapperMap-Markers");
+    private static final ThreadPoolExecutor PASS_EXECUTOR = markerExecutor("DapperMap-Markers");
 
-    private record OffThreadKey(java.util.UUID viewer, String provider) { }
+    private record OffThreadKey(UUID viewer, String provider) { }
     /** The world and provider asked, the lookup in flight, when it started, and the last finished markers. */
-    private record OffThreadLookup(World world, Object provider, java.util.concurrent.CompletableFuture<List<MapMarker>> future,
+    private record OffThreadLookup(World world, Object provider, CompletableFuture<List<MapMarker>> future,
                                    long startedMs, List<MapMarker> last) { }
     private static final Map<OffThreadKey, OffThreadLookup> OFF_THREAD = new ConcurrentHashMap<>();
 
-    private static java.util.concurrent.ThreadPoolExecutor markerExecutor(String name) {
-        java.util.concurrent.ThreadPoolExecutor executor = new java.util.concurrent.ThreadPoolExecutor(
-                1, 1, 30L, java.util.concurrent.TimeUnit.SECONDS,
-                new java.util.concurrent.LinkedBlockingQueue<>(256),
+    /** One named background thread with a queue of 256, which ends after 30 idle seconds. */
+    private static ThreadPoolExecutor markerExecutor(String name) {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                1, 1, 30L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(256),
                 DapperMapUtil.daemonThreads(name),
-                new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
+                new ThreadPoolExecutor.AbortPolicy());
         executor.allowCoreThreadTimeOut(true); // No idle thread when nobody needs these markers.
         return executor;
     }
@@ -384,7 +404,7 @@ public final class NativeWorldMapIntegration {
      * refresh is in flight, and a failed lookup keeps them. Marker thread (one pass per player
      * at a time, so each key has a single writer).
      */
-    private static List<MapMarker> offThreadMarkers(java.util.UUID viewer, String key,
+    private static List<MapMarker> offThreadMarkers(UUID viewer, String key,
                                                     WorldMapManager.MarkerProvider provider,
                                                     World world, Player player) {
         if (viewer == null) return List.of();
@@ -400,15 +420,15 @@ public final class NativeWorldMapIntegration {
         long now = System.currentTimeMillis();
         if (lookup == null || (lookup.future().isDone() && now - lookup.startedMs() >= OFF_THREAD_REFRESH_MS)) {
             try {
-                java.util.concurrent.CompletableFuture<List<MapMarker>> started =
-                        java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                CompletableFuture<List<MapMarker>> started =
+                        CompletableFuture.supplyAsync(() -> {
                             // Copies of the markers only: nothing here touches DapperMap state.
                             List<MapMarker> collected = new ArrayList<>(2);
                             provider.update(world, player, collector(collected::add));
                             return collected;
                         }, MARKER_EXECUTOR);
                 DapperMapUtil.putBounded(OFF_THREAD, id, new OffThreadLookup(world, provider, started, now, last), 1024);
-            } catch (java.util.concurrent.RejectedExecutionException busy) {
+            } catch (RejectedExecutionException busy) {
                 // Queue full: keep the last markers and try again on the next scan.
                 if (lookup != null && last != lookup.last()) OFF_THREAD.put(id, new OffThreadLookup(
                         world, provider, lookup.future(), lookup.startedMs(), last));
@@ -420,7 +440,7 @@ public final class NativeWorldMapIntegration {
     }
 
     /** Drops a departed player's off-thread lookups (and the World references they hold). */
-    public static void forgetPlayer(java.util.UUID uuid) {
+    public static void forgetPlayer(UUID uuid) {
         if (uuid != null) {
             OFF_THREAD.keySet().removeIf(key -> uuid.equals(key.viewer()));
             RADAR.remove(uuid);
@@ -442,13 +462,13 @@ public final class NativeWorldMapIntegration {
     }
 
     /** View distance is ignored: the minimap edge-tracks distant markers itself. */
-    private static MarkersCollector collector(java.util.function.Consumer<MapMarker> sink) {
+    private static MarkersCollector collector(Consumer<MapMarker> sink) {
         return new MarkersCollector() {
             @Override public void add(MapMarker marker) { collect(marker); }
             @Override public void addIgnoreViewDistance(MapMarker marker) { collect(marker); }
             @SuppressWarnings("deprecation")
             @Override public Predicate<PlayerRef> getPlayerMapFilter() { return null; }
-            @Override public boolean isInViewDistance(double mx, double mz) { return true; }
+            @Override public boolean isInViewDistance(double markerX, double markerZ) { return true; }
             private void collect(MapMarker marker) {
                 if (marker != null && marker.transform != null && marker.transform.position != null) sink.accept(marker);
             }
@@ -461,12 +481,32 @@ public final class NativeWorldMapIntegration {
      * names that only BetterMap ships). Off the world thread.
      */
     public static DynamicAssetPublisher.PreparedAsset prepareIconAsset(
-            String image, java.awt.Color tint, String playerSlug) {
+            String image, Color tint, String playerSlug) {
         if (playerSlug == null || playerSlug.isBlank() || markerImage(image) == null) return null;
-        byte[] source = registryIcon(image);
-        if (source == null) source = BetterMapIntegration.loaderIcon(fileName(image));
+        byte[] source = iconSource(image);
         if (source == null) { reportMissing(image); return null; }
-        return publishTinted("worldmap-", image, source, tint, playerSlug);
+        return publishTinted(WORLD_MAP_KIND, image, source, tint, playerSlug);
+    }
+
+    /** A marker icon's original PNG: Hytale's common assets first, then BetterMap's bundled icons; null when neither has it. */
+    private static byte[] iconSource(String image) {
+        byte[] source = registryIcon(image);
+        return source != null ? source : BetterMapIntegration.loaderIcon(fileName(image));
+    }
+
+    /**
+     * An icon tinted {@code rgb} (white returns it unchanged), or null when it can't be drawn. Results are
+     * shared by every player. {@code kind}: which mod's icon this is, as both may have one of the same name.
+     */
+    private static byte[] tintedIcon(String kind, String image, byte[] source, int rgb) {
+        if (rgb == 0xFFFFFF) return source;
+        String cacheKey = kind + image + "#" + DapperMapUtil.hex6(rgb);
+        byte[] tinted = TINTED_ICON_BYTES.get(cacheKey);
+        if (tinted != null) return tinted;
+        tinted = DapperMapUtil.tintPng(source, rgb);
+        if (tinted == null || tinted.length == 0) return null;
+        DapperMapUtil.putBounded(TINTED_ICON_BYTES, cacheKey, tinted, 256);
+        return tinted;
     }
 
     /**
@@ -474,7 +514,7 @@ public final class NativeWorldMapIntegration {
      * path first, then a filename index of every common UI image (for icons stored in other
      * folders). Runs on the render pool: CommonAsset blobs are only weakly cached and may
      * reload asynchronously, so a short bounded wait is used instead of getNow(null), which
-     * previously reported existing icons such as Spawn.png as missing.
+     * would report existing icons such as Spawn.png as missing.
      */
     static byte[] registryIcon(String image) {
         String[] candidates = image.startsWith("UI/") ? new String[]{image}
@@ -503,7 +543,7 @@ public final class NativeWorldMapIntegration {
      * packs loaded later are picked up without rescanning on every miss.
      */
     private static String indexedPath(String filename) {
-        String key = filename.toLowerCase(java.util.Locale.ROOT);
+        String key = filename.toLowerCase(Locale.ROOT);
         Map<String, String> index = filenameIndex;
         long now = System.currentTimeMillis();
         if (index == null || (!index.containsKey(key) && filenameIndexRebuildDue(now))) {
@@ -541,14 +581,14 @@ public final class NativeWorldMapIntegration {
 
     /** Indexes every common UI .png by filename, preferring world-map marker folders. */
     private static Map<String, String> buildFilenameIndex() {
-        Map<String, String> index = new java.util.HashMap<>();
+        Map<String, String> index = new HashMap<>();
         filenameIndexAssetCount = commonAssetCount();
         try {
             for (List<CommonAssetRegistry.PackAsset> assets : CommonAssetRegistry.getAllAssets()) {
                 if (assets == null || assets.isEmpty()) continue;
                 String name = assets.get(0).asset().getName();
                 if (name == null || !name.startsWith("UI/") || !name.endsWith(".png")) continue;
-                String key = fileName(name).toLowerCase(java.util.Locale.ROOT);
+                String key = fileName(name).toLowerCase(Locale.ROOT);
                 String existing = index.get(key);
                 if (existing == null || (!existing.contains("WorldMap") && name.contains("WorldMap"))) index.put(key, name);
             }
@@ -560,19 +600,11 @@ public final class NativeWorldMapIntegration {
 
     /** Tints (when needed) and prepares a per-player dynamic asset; tinted bytes are shared. */
     static DynamicAssetPublisher.PreparedAsset publishTinted(String kind, String image, byte[] source,
-                                                             java.awt.Color tint, String playerSlug) {
+                                                             Color tint, String playerSlug) {
         int rgb = tint != null ? tint.getRGB() & 0xFFFFFF : 0xFFFFFF;
         String hex = DapperMapUtil.hex6(rgb);
-        byte[] published = source;
-        if (rgb != 0xFFFFFF) {
-            String cacheKey = kind + image + "#" + hex;
-            published = TINTED_ICON_BYTES.get(cacheKey);
-            if (published == null) {
-                published = DapperMapUtil.tintPng(source, rgb);
-                if (published == null || published.length == 0) return null;
-                DapperMapUtil.putBounded(TINTED_ICON_BYTES, cacheKey, published, 256);
-            }
-        }
+        byte[] published = tintedIcon(kind, image, source, rgb);
+        if (published == null) return null;
         String baseName = image.substring(0, image.length() - 4).replace('/', '_');
         // Source and tinted arrays are cached and never modified: hash each once, not once per player.
         return DynamicAssetPublisher.prepareShared("UI/DapperMap/" + kind + playerSlug + "-" + baseName + "-" + hex + ".png", published);
@@ -588,17 +620,10 @@ public final class NativeWorldMapIntegration {
      */
     public static byte[] previewIcon(String image, int rgb) {
         if (markerImage(image) == null) return null;
-        byte[] source = registryIcon(image);
-        if (source == null) source = BetterMapIntegration.loaderIcon(fileName(image));
-        if (source == null || (rgb & 0xFFFFFF) == 0xFFFFFF) return source;
-        String cacheKey = "preview" + image + "#" + DapperMapUtil.hex6(rgb);
-        byte[] tinted = TINTED_ICON_BYTES.get(cacheKey);
-        if (tinted == null) {
-            tinted = DapperMapUtil.tintPng(source, rgb);
-            if (tinted == null || tinted.length == 0) return source;
-            DapperMapUtil.putBounded(TINTED_ICON_BYTES, cacheKey, tinted, 256);
-        }
-        return tinted;
+        byte[] source = iconSource(image);
+        if (source == null) return null;
+        byte[] tinted = tintedIcon(WORLD_MAP_KIND, image, source, rgb & 0xFFFFFF); // Shared with the live map's icons.
+        return tinted == null ? source : tinted;
     }
 
     /** Logs each unresolvable icon name once, to help identify missing marker artwork. */
@@ -608,8 +633,8 @@ public final class NativeWorldMapIntegration {
     }
 
     /**
-     * Normalised image name per raw marker image name ("" = rejected). Marker scans run on the
-     * world thread for every marker every 2 s, and only a handful of distinct names exist, so
+     * Normalised image name per raw marker image name ("" = rejected). Marker scans run
+     * this for every marker every 2 s, and only a handful of distinct names exist, so
      * the string clean-up and pattern match run once per name instead of once per marker.
      */
     private static final Map<String, String> MARKER_IMAGES = new ConcurrentHashMap<>();
@@ -637,14 +662,14 @@ public final class NativeWorldMapIntegration {
     }
 
     /** Tint carried by a marker's TintComponent; white when untinted. */
-    static java.awt.Color markerTint(MapMarker marker) {
+    static Color markerTint(MapMarker marker) {
         if (marker.components != null) {
             for (MapMarkerComponent component : marker.components) {
                 if (component instanceof TintComponent tint && tint.color != null) {
-                    return new java.awt.Color(DapperMapUtil.rgb(tint.color));
+                    return new Color(DapperMapUtil.rgb(tint.color));
                 }
             }
         }
-        return java.awt.Color.WHITE;
+        return Color.WHITE;
     }
 }
