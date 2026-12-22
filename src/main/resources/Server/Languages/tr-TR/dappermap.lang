@@ -85,6 +85,9 @@ row.limit_caves.desc = Oyuncuların Mağara Haritası ayarına izin verin veya m
 row.section_terrain_images = ARAZİ GÖRÜNTÜLERİ
 row.terrain_colours = Arazi rengi azaltma
 row.terrain_colours.desc = Daha az renk daha küçük arazi görüntüleri sağlar (oyunculara daha az veri gider), ancak harita renklerini değiştirebilir. Kapalı tam renkleri gönderir.
+row.section_cave_map = MAĞARA HARİTASI
+row.cave_map_depth = Başlangıç derinliği
+row.cave_map_depth.desc = Mağara Haritası'nın başlaması için oyuncuların yerin ne kadar altında olması gerektiği. Bodrumlar mağara gibi görünüyorsa artırın; sığ mağaralar için azaltın.
 row.info_panel = Bilgi paneli
 row.info_panel.desc = Mini harita görünür kalırken bilgi panelini gösterin veya gizleyin.
 row.panel_position = Bilgi paneli konumu
@@ -212,6 +215,7 @@ limit.over.tooltip = Bu sunucu bu ayarı {limit} ile sınırlıyor. Seçiminiz s
 limit.note = {description} Sunucu sınırı: {limit}.
 terrain.off = Kapalı (tam renkler)
 terrain.colours = {value} renk
+cave_depth.default = {value} (varsayılan)
 
 # === position tab ({x} and {y} are percentages) ===
 
@@ -436,7 +440,7 @@ command.help.desc = Komutları ve kabul edilen değerleri listeler
 command.reset.desc = Ayarları varsayılanlara döndürür
 command.colours.desc = Renkleri yapılandırır
 command.admin.desc = Yeni DapperMap oyuncuları için sunucu varsayılanlarını yapılandırır
-command.admin.limit.desc = Sunucu sınırları: limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256>]
+command.admin.limit.desc = Sunucu sınırları: limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256> | cave-depth <4..64>]
 command.admin.stats.desc = DapperMap’in sunucu yükünü gösterir
 command.admin.load-shedding.desc = Uyarlanabilir yük azaltmayı açar veya kapatır (on|off)
 
@@ -489,10 +493,10 @@ reply.admin.denied = DapperMap sunucu varsayılanlarını yönetme izniniz yok.
 reply.admin.help = Sunucu varsayılanları, oyuncu komutlarıyla aynı ayarları ve değerleri kabul eder.
 reply.admin.server = Sunucu: {usage}
 reply.admin.status = Sunucu varsayılanları: {line}
-reply.admin.server_status = Sunucu sınırları: {limits}; arazi renkleri: {colours}; yük azaltma: {shedding}.
+reply.admin.server_status = Sunucu sınırları: {limits}; arazi renkleri: {colours}; Mağara Haritası başlangıç derinliği: {depth}; yük azaltma: {shedding}.
 reply.admin.reset = DapperMap sunucu varsayılanları mod varsayılanlarına döndürüldü.
 reply.admin.minimap = DapperMap sunucu varsayılanı: mini harita {state}.
-reply.limits.summary = DapperMap sunucu sınırları: {limits}; arazi renkleri: {colours}
+reply.limits.summary = DapperMap sunucu sınırları: {limits}; arazi renkleri: {colours}; Mağara Haritası başlangıç derinliği: {depth}
 reply.limits.players = (şu anda {count} oyuncu sınırlı).
 reply.shedding.state = DapperMap yük azaltma: {state}.
 reply.shedding.active = DapperMap yük azaltma: {state} ve şu anda devrede.

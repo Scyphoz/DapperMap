@@ -66,10 +66,10 @@ With **Cave Map** on (Display tab, on by default), the minimap switches to a cav
 
 - Each spot shows the walkable floor nearest your height, in Hytale's block colours: brighter where the floor is above you, darker where it is below. Rock at head height is drawn dark, and water and lava are tinted with their own colours.
 - The view follows your height in 2-block steps, so walking over uneven floors doesn't redraw the map at every block. Mining or building nearby shows on the next refresh.
-- "Underground" means your head is at least 10 blocks below the ground level around you and something is above you. Ground level comes from Hytale's own height map for an area about 33 blocks across around you (its lower quarter, so tree canopies and roofs don't raise it). Basements, covered rooms and overhangs stay on the surface map, open pits and ravines count as open sky, and the reading stays steady in caverns and dungeons. Once on, the cave view stays until you are less than 6 blocks below ground level. Server owners can change the depth with `CaveMapDepth` in the config. Switching waits for two matching checks (about a second), and your underground state is followed even while Cave Map is off, so turning it on underground shows the cave view straight away.
+- "Underground" means your head is at least 10 blocks below the ground level around you and something is above you. Ground level comes from Hytale's own height map for an area about 33 blocks across around you (its lower quarter, so tree canopies and roofs don't raise it). Basements, covered rooms and overhangs stay on the surface map, open pits and ravines count as open sky, and the reading stays steady in caverns and dungeons. Once on, the cave view stays until you are less than 6 blocks below ground level. Administrators can change the depth with **Cave Map Start Depth** on the admin page or `/dappermap admin limit cave-depth`. Switching waits for two matching checks (about a second), and your underground state is followed even while Cave Map is off, so turning it on underground shows the cave view straight away.
 - Only loaded chunks are read: Cave Map never makes the server load or generate terrain.
 - When the BetterMap integration is on and BetterMap is installed, the cave view uses the same colours as BetterMap's cave map. BetterMap's own large map is unchanged.
-- Administrators can switch Cave Map off for every player with the **Cave Map** server limit (`/dappermap admin limit caves off` or the admin page). Players keep their own choice and use it again when the limit is lifted.
+- Administrators can switch Cave Map off for every player with the **Cave Map** server limit (`/dappermap admin limit caves off` or the admin page). While it is off, the Cave Map row on the player page is greyed out and shows **Disabled**. Players keep their own choice and use it again when the limit is lifted.
 
 ### Rotation and compass
 
@@ -249,7 +249,7 @@ The settings interface is divided into Display, Markers, Info Panel, Position, C
 
 - **Display:** Map Appearance, Compass Ring, Font Size, and Performance (Update Speed and Texture Resolution)
 - **Markers:** Players, Creatures, Other and Marker Size
-- **Server Limits (admin page only):** player setting caps and Terrain Images (Terrain Colour Reduction)
+- **Server Limits (admin page only):** player setting caps, Terrain Images (Terrain Colour Reduction) and Cave Map (allow or switch off, and Cave Map Start Depth)
 
 Each setting shows a short description directly under its name, with its control in a column on the right.
 
@@ -271,6 +271,7 @@ Administrators can cap the most demanding settings for every player from the adm
 
 - **Update Speed**, **Texture Resolution**, **Zoom Radius** and **Max Creature Markers** can each be capped. Players above a cap are held at the cap while it applies, but keep their own saved choice and use it again if the limit is lifted.
 - **Terrain Colour Reduction** reduces each terrain image to a set number of colours (32, 64, 96, 128, 192 or 256) to keep downloads small. Fewer colours mean less data sent to players, but map colours can shift slightly. **Off** (the default) sends exact colours, at the cost of noticeably larger terrain images; 256 colours is a good choice where download size matters. A change applies straight away to every live minimap.
+- **Cave Map Start Depth** sets how far below ground a player must be before the cave view starts (4 to 64 blocks, 10 by default). Raise it if basements in bases show as caves, lower it to show shallow caves. A change takes effect within about a second.
 
 `/dappermap admin stats` shows DapperMap's server load figures, and `/dappermap admin load-shedding on|off` steps live minimaps down one update speed while the server is busy.
 
@@ -410,16 +411,18 @@ Examples:
 /dappermap admin integration bettermap on
 /dappermap admin colours compass-dashes #57D8D0
 /dappermap admin limit colours 256
+/dappermap admin limit cave-depth 16
 ```
 
 Server controls (admin only):
 
 | Command | Description |
 | --- | --- |
-| `/dappermap admin limit` | Show the server limits and terrain colour reduction |
+| `/dappermap admin limit` | Show the server limits, terrain colour reduction and Cave Map start depth |
 | `/dappermap admin limit speed\|resolution\|zoom\|creatures <value\|none>` | Cap a setting for every player (`none` removes the cap). Players keep their own choice and use it again if the limit is lifted |
 | `/dappermap admin limit caves on\|off` | Cave Map for every player: `on` (the default) lets each player choose, `off` switches it off for everyone. Players keep their own choice |
 | `/dappermap admin limit colours off\|32\|64\|96\|128\|192\|256` | Terrain Colour Reduction for every player (`off` sends exact colours) |
+| `/dappermap admin limit cave-depth <4..64>\|default` | Cave Map Start Depth for every player: how many blocks below ground the cave view starts (default 10) |
 | `/dappermap admin stats` | Show DapperMap server load figures |
 | `/dappermap admin load-shedding on\|off` | Step live minimaps down one update speed while the server is busy |
 
@@ -603,7 +606,7 @@ This permission allows an in-game player to:
 
 - Open `/dappermap admin settings`
 - View and change all server-default settings
-- Set server limits and terrain colour reduction, view server stats and control load shedding
+- Set server limits, terrain colour reduction and Cave Map start depth, view server stats and control load shedding
 - Use every `/dappermap admin <setting>` subcommand
 - Reset administrator defaults to the mod defaults
 
@@ -622,7 +625,7 @@ The main `dappermap_minimap.json` file contains the initial mod-level defaults:
 | `ShowCoordinates` | `true` | Initial coordinate-readout state |
 | `GrantPlayerSettingsByDefault` | `true` | Whether player permissions are granted through Hytale's default player group |
 | `CaveMapAllowed` | `true` | Cave Map server limit: `true` lets each player use their own Cave Map setting, `false` switches it off for everyone. Best changed with `/dappermap admin limit caves` or the admin page |
-| `CaveMapDepth` | `10` | Cave Map start depth: how many blocks a player's head must be below the ground level around them before the cave view starts (4 to 64). Raise it if basements in bases switch to the cave view, lower it to show shallow caves |
+| `CaveMapDepth` | `10` | Cave Map start depth: how many blocks a player's head must be below the ground level around them before the cave view starts (4 to 64). Raise it if basements in bases switch to the cave view, lower it to show shallow caves. Best changed with `/dappermap admin limit cave-depth` or the admin page |
 | `TerrainColours` | `0` | Terrain Colour Reduction: `0` is off (exact colours), otherwise 32 to 256 colours. Best changed with `/dappermap admin limit colours` or the admin page |
 
 The administrator settings page provides the full set of operational defaults. These are stored independently from the bootstrap configuration.

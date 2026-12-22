@@ -85,6 +85,9 @@ row.limit_caves.desc = Autorise le réglage Carte des grottes de chaque joueur, 
 row.section_terrain_images = IMAGES DU TERRAIN
 row.terrain_colours = Réduction des couleurs
 row.terrain_colours.desc = Moins de couleurs donnent des images de terrain plus légères (moins de données envoyées) mais peuvent altérer les couleurs. Désactivé envoie les couleurs exactes.
+row.section_cave_map = CARTE DES GROTTES
+row.cave_map_depth = Profondeur de départ
+row.cave_map_depth.desc = Profondeur sous le sol à partir de laquelle la carte des grottes s'active. Augmentez-la si les sous-sols s'affichent comme des grottes ; réduisez-la pour les grottes peu profondes.
 row.info_panel = Panneau d'informations
 row.info_panel.desc = Affiche ou masque le panneau d'informations en gardant la mini-carte visible.
 row.panel_position = Position du panneau
@@ -212,6 +215,7 @@ limit.over.tooltip = Ce serveur limite ce réglage à {limit}. Votre choix est c
 limit.note = {description} Limite du serveur : {limit}.
 terrain.off = Désactivé (couleurs exactes)
 terrain.colours = {value} couleurs
+cave_depth.default = {value} (par défaut)
 
 # === position tab ({x} and {y} are percentages) ===
 
@@ -436,7 +440,7 @@ command.help.desc = Liste les commandes et les valeurs acceptées
 command.reset.desc = Rétablit les réglages par défaut
 command.colours.desc = Configure les couleurs
 command.admin.desc = Configure les valeurs du serveur pour les nouveaux joueurs de DapperMap
-command.admin.limit.desc = Limites du serveur : limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256>]
+command.admin.limit.desc = Limites du serveur : limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256> | cave-depth <4..64>]
 command.admin.stats.desc = Affiche la charge de DapperMap sur le serveur
 command.admin.load-shedding.desc = Active ou désactive l’allègement de charge adaptatif (on|off)
 
@@ -489,10 +493,10 @@ reply.admin.denied = Vous n’avez pas la permission de gérer les valeurs du se
 reply.admin.help = Les valeurs du serveur acceptent les mêmes réglages et valeurs que les commandes des joueurs.
 reply.admin.server = Serveur : {usage}
 reply.admin.status = Valeurs du serveur : {line}
-reply.admin.server_status = Limites du serveur : {limits} ; couleurs du terrain : {colours} ; allègement de charge : {shedding}.
+reply.admin.server_status = Limites du serveur : {limits} ; couleurs du terrain : {colours} ; profondeur de départ de la carte des grottes : {depth} ; allègement de charge : {shedding}.
 reply.admin.reset = Valeurs du serveur de DapperMap rétablies à celles du mod.
 reply.admin.minimap = Valeur du serveur de DapperMap : mini-carte {state}.
-reply.limits.summary = Limites du serveur DapperMap : {limits} ; couleurs du terrain : {colours}
+reply.limits.summary = Limites du serveur DapperMap : {limits} ; couleurs du terrain : {colours} ; profondeur de départ de la carte des grottes : {depth}
 reply.limits.players = ({count} joueur(s) actuellement limité(s)).
 reply.shedding.state = Allègement de charge de DapperMap : {state}.
 reply.shedding.active = Allègement de charge de DapperMap : {state} et actuellement en cours.

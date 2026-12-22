@@ -166,6 +166,18 @@ public class DapperMap extends JavaPlugin {
     }
 
     /**
+     * Sets how far below ground players must be before Cave Map starts (4..64 blocks): stores it in the
+     * config and saves the file. Live minimaps pick it up at their next underground check (within 0.5 s).
+     */
+    public static void applyCaveMapDepth(int blocks) {
+        DapperMapConfig current = config();
+        if (current == null) return;
+        current.setCaveMapDepth(blocks);
+        DynamicCaveRenderer.setCaveDepth(current.getCaveMapDepth());
+        saveConfig();
+    }
+
+    /**
      * Writes dappermap_minimap.json after an admin changes limits or load shedding in game.
      * Single-flight: two saves never write the shared temp file at once. Requests made while one
      * runs coalesce into exactly one more save, which writes the newest values.

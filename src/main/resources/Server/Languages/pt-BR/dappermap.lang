@@ -85,6 +85,9 @@ row.limit_caves.desc = Permite a configuração de mapa de cavernas de cada joga
 row.section_terrain_images = IMAGENS DO TERRENO
 row.terrain_colours = Redução de cores
 row.terrain_colours.desc = Menos cores geram imagens de terreno menores (menos dados enviados), mas podem alterar as cores do mapa. Desativado envia as cores exatas.
+row.section_cave_map = MAPA DE CAVERNAS
+row.cave_map_depth = Profundidade inicial
+row.cave_map_depth.desc = A que profundidade abaixo do solo os jogadores devem estar para o mapa de cavernas começar. Aumente se porões aparecerem como cavernas; diminua para cavernas rasas.
 row.info_panel = Painel de informações
 row.info_panel.desc = Mostra ou oculta o painel de informações mantendo o minimapa visível.
 row.panel_position = Posição do painel
@@ -212,6 +215,7 @@ limit.over.tooltip = Este servidor limita este ajuste a {limit}. Sua escolha é 
 limit.note = {description} Limite do servidor: {limit}.
 terrain.off = Desativado (cores exatas)
 terrain.colours = {value} cores
+cave_depth.default = {value} (padrão)
 
 # === position tab ({x} and {y} are percentages) ===
 
@@ -436,7 +440,7 @@ command.help.desc = Lista os comandos e os valores aceitos
 command.reset.desc = Restaura os ajustes padrão
 command.colours.desc = Configura as cores
 command.admin.desc = Configura os padrões do servidor para novos jogadores do DapperMap
-command.admin.limit.desc = Limites do servidor: limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256>]
+command.admin.limit.desc = Limites do servidor: limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256> | cave-depth <4..64>]
 command.admin.stats.desc = Mostra a carga do DapperMap no servidor
 command.admin.load-shedding.desc = Liga ou desliga a redução de carga adaptativa (on|off)
 
@@ -489,10 +493,10 @@ reply.admin.denied = Você não tem permissão para gerenciar os padrões do ser
 reply.admin.help = Os padrões do servidor aceitam os mesmos ajustes e valores que os comandos de jogador.
 reply.admin.server = Servidor: {usage}
 reply.admin.status = Padrões do servidor: {line}
-reply.admin.server_status = Limites do servidor: {limits}; cores do terreno: {colours}; redução de carga: {shedding}.
+reply.admin.server_status = Limites do servidor: {limits}; cores do terreno: {colours}; profundidade inicial do mapa de cavernas: {depth}; redução de carga: {shedding}.
 reply.admin.reset = Padrões do servidor do DapperMap restaurados para os do mod.
 reply.admin.minimap = Padrão do servidor do DapperMap: minimapa {state}.
-reply.limits.summary = Limites do servidor do DapperMap: {limits}; cores do terreno: {colours}
+reply.limits.summary = Limites do servidor do DapperMap: {limits}; cores do terreno: {colours}; profundidade inicial do mapa de cavernas: {depth}
 reply.limits.players = ({count} jogador(es) limitado(s) agora).
 reply.shedding.state = Redução de carga do DapperMap: {state}.
 reply.shedding.active = Redução de carga do DapperMap: {state} e ativa agora.

@@ -85,6 +85,9 @@ row.limit_caves.desc = 允许玩家自行设置洞穴地图，或为所有人关
 row.section_terrain_images = 地形图像
 row.terrain_colours = 地形减色
 row.terrain_colours.desc = 颜色越少，地形图像越小（发送给玩家的数据越少），但地图颜色可能有偏差。关闭时发送精确颜色。
+row.section_cave_map = 洞穴地图
+row.cave_map_depth = 起始深度
+row.cave_map_depth.desc = 玩家需要在地面以下多深才会显示洞穴地图。如果地下室被显示为洞穴，请调高；想显示较浅的洞穴，请调低。
 row.info_panel = 信息面板
 row.info_panel.desc = 显示或隐藏信息面板，小地图保持可见。
 row.panel_position = 信息面板位置
@@ -212,6 +215,7 @@ limit.over.tooltip = 此服务器将该设置限制为 {limit}。你的选择会
 limit.note = {description} 服务器限制：{limit}。
 terrain.off = 关闭（精确颜色）
 terrain.colours = {value} 色
+cave_depth.default = {value}（默认）
 
 # === position tab ({x} and {y} are percentages) ===
 
@@ -436,7 +440,7 @@ command.help.desc = 列出命令和可用的值
 command.reset.desc = 将设置恢复为默认
 command.colours.desc = 配置颜色
 command.admin.desc = 配置新 DapperMap 玩家的服务器默认设置
-command.admin.limit.desc = 服务器限制：limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256>]
+command.admin.limit.desc = 服务器限制：limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256> | cave-depth <4..64>]
 command.admin.stats.desc = 显示 DapperMap 的服务器负载数据
 command.admin.load-shedding.desc = 开启或关闭自适应降载 (on|off)
 
@@ -489,10 +493,10 @@ reply.admin.denied = 你没有管理 DapperMap 服务器默认设置的权限。
 reply.admin.help = 服务器默认设置接受与玩家命令相同的设置和值。
 reply.admin.server = 服务器：{usage}
 reply.admin.status = 服务器默认：{line}
-reply.admin.server_status = 服务器限制：{limits}；地形颜色：{colours}；降载：{shedding}。
+reply.admin.server_status = 服务器限制：{limits}；地形颜色：{colours}；洞穴地图起始深度：{depth}；降载：{shedding}。
 reply.admin.reset = DapperMap 服务器默认设置已恢复为模组默认。
 reply.admin.minimap = DapperMap 服务器默认：小地图{state}。
-reply.limits.summary = DapperMap 服务器限制：{limits}；地形颜色：{colours}
+reply.limits.summary = DapperMap 服务器限制：{limits}；地形颜色：{colours}；洞穴地图起始深度：{depth}
 reply.limits.players = （当前有 {count} 名玩家受到限制）。
 reply.shedding.state = DapperMap 降载：{state}。
 reply.shedding.active = DapperMap 降载：{state}，当前正在生效。

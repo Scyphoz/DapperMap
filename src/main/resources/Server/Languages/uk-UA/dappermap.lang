@@ -85,6 +85,9 @@ row.limit_caves.desc = Дозволити гравцям налаштуванн�
 row.section_terrain_images = ЗОБРАЖЕННЯ МІСЦЕВОСТІ
 row.terrain_colours = Зменшення кольорів
 row.terrain_colours.desc = Менше кольорів — менші зображення місцевості (менше даних гравцям), але кольори карти можуть зміститися. «Вимк.» надсилає точні кольори.
+row.section_cave_map = КАРТА ПЕЧЕР
+row.cave_map_depth = Глибина ввімкнення
+row.cave_map_depth.desc = На якій глибині під землею вмикається карта печер. Збільште, якщо підвали показуються як печери; зменште для неглибоких печер.
 row.info_panel = Інфопанель
 row.info_panel.desc = Показати або сховати інфопанель, не ховаючи мінікарту.
 row.panel_position = Положення інфопанелі
@@ -212,6 +215,7 @@ limit.over.tooltip = Сервер обмежує це налаштування �
 limit.note = {description} Ліміт сервера: {limit}.
 terrain.off = Вимк. (точні кольори)
 terrain.colours = {value} кол.
+cave_depth.default = {value} (за замовчуванням)
 
 # === position tab ({x} and {y} are percentages) ===
 
@@ -436,7 +440,7 @@ command.help.desc = Список команд і допустимих значе
 command.reset.desc = Скинути налаштування до типових
 command.colours.desc = Налаштування кольорів
 command.admin.desc = Типові налаштування сервера для нових гравців DapperMap
-command.admin.limit.desc = Ліміти сервера: limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256>]
+command.admin.limit.desc = Ліміти сервера: limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256> | cave-depth <4..64>]
 command.admin.stats.desc = Показати навантаження DapperMap на сервер
 command.admin.load-shedding.desc = Увімкнути або вимкнути адаптивне зниження навантаження (on|off)
 
@@ -489,10 +493,10 @@ reply.admin.denied = У вас немає дозволу керувати зна
 reply.admin.help = Значення сервера приймають ті самі налаштування й значення, що й команди гравців.
 reply.admin.server = Сервер: {usage}
 reply.admin.status = Значення сервера: {line}
-reply.admin.server_status = Ліміти сервера: {limits}; кольори місцевості: {colours}; зниження навантаження: {shedding}.
+reply.admin.server_status = Ліміти сервера: {limits}; кольори місцевості: {colours}; глибина ввімкнення карти печер: {depth}; зниження навантаження: {shedding}.
 reply.admin.reset = Значення сервера DapperMap скинуто до значень мода.
 reply.admin.minimap = Значення сервера DapperMap: мінікарта {state}
-reply.limits.summary = Ліміти сервера DapperMap: {limits}; кольори місцевості: {colours}
+reply.limits.summary = Ліміти сервера DapperMap: {limits}; кольори місцевості: {colours}; глибина ввімкнення карти печер: {depth}
 reply.limits.players = (зараз обмежено гравців: {count}).
 reply.shedding.state = Зниження навантаження DapperMap: {state}
 reply.shedding.active = Зниження навантаження DapperMap: {state}, зараз діє.

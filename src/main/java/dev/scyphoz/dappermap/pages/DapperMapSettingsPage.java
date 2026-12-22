@@ -24,6 +24,7 @@ import com.hypixel.hytale.server.core.universe.world.storage.EntityStore;
 import dev.scyphoz.dappermap.DapperMap;
 import dev.scyphoz.dappermap.config.DapperMapConfig;
 import dev.scyphoz.dappermap.dynamic.DynamicAssetPublisher;
+import dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapColours.Key;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapColours;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapRenderer;
@@ -114,6 +115,10 @@ public final class DapperMapSettingsPage
     private int draftTerrainColours = -1;
     /** Admin Server tab row for the server-wide terrain colour reduction (not a per-player limit). */
     private static final String TERRAIN_COLOURS_ROW = "terrain_colours";
+    /** Admin page only: unsaved Cave Map start depth in blocks (-1 = not loaded); saved on Apply. */
+    private int draftCaveDepth = -1;
+    /** Admin Server tab row for the server-wide Cave Map start depth (not a per-player limit). */
+    private static final String CAVE_DEPTH_ROW = "cave_map_depth";
     /** The admin node (outside the player command tree, so player wildcard grants never reach it). */
     private static final PermissionQuery ADMIN_PERMISSION = DapperMapPermissions.ADMIN;
 
@@ -166,6 +171,7 @@ public final class DapperMapSettingsPage
         }
         if (this.adminMode && this.draftLimits == null) this.draftLimits = this.config.limits();
         if (this.adminMode && this.draftTerrainColours < 0) this.draftTerrainColours = this.config.getTerrainColours();
+        if (this.adminMode && this.draftCaveDepth < 0) this.draftCaveDepth = this.config.getCaveMapDepth();
         if (this.previewSnapshot == null) this.previewSnapshot = this.sessions.startLivePreview(this.playerRef.getUuid(), this.previewWorld, this.previewListener);
         DynamicMinimapSetting settings = this.draftSettings;
 
@@ -779,6 +785,7 @@ public final class DapperMapSettingsPage
             if (limitRow && row.kind == Kind.DROPDOWN) {
                 // Independent of the defaults draft (stays editable when the default minimap is off).
                 if (TERRAIN_COLOURS_ROW.equals(row.id)) this.terrainColoursRow(builder, events, index, row);
+                else if (CAVE_DEPTH_ROW.equals(row.id)) this.caveDepthRow(builder, events, index, row);
                 else this.limitRow(builder, events, index, row);
             } else if (row.kind == Kind.HEADER) {
                 builder.append("#DapperMapSettingsList", "Pages/DapperMapSectionRow.ui");
@@ -804,7 +811,7 @@ public final class DapperMapSettingsPage
         String selector = "#DapperMapSettingsList[" + index + "]";
         builder.append("#DapperMapSettingsList", "Pages/DapperMapDisabledDropdownRow.ui");
         builder.set(selector + " #RowLabel.Text", this.rowLabel(row));
-        builder.set(selector + " #RowDescription.Text", this.description(row.id));
+        builder.set(selector + " #RowDescription.Text", this.rowDescription(row.id));
         builder.set(selector + " #ValueLabel.Text", this.lang.get("row.disabled", "Disabled"));
     }
 
@@ -920,7 +927,11 @@ public final class DapperMapSettingsPage
             case "apply_settings" -> this.applyDraft(ref, store, event);
             case "admin_settings" -> this.openAdminPage(ref, store);
             case "reset_defaults" -> this.resetDraft();
-            case "dropdown_" + TERRAIN_COLOURS_ROW -> this.chooseTerrainColours(event.value);
+            // Admin page only, like the limits: page drafts saved with Apply, dropped on cancel.
+            case "dropdown_" + TERRAIN_COLOURS_ROW ->
+                    this.draftTerrainColours = this.chosenValue(event.value, this.terrainColourChoices(), this.draftTerrainColours);
+            case "dropdown_" + CAVE_DEPTH_ROW ->
+                    this.draftCaveDepth = this.chosenValue(event.value, this.caveDepthChoices(), this.draftCaveDepth);
             default -> {
                 if (action.startsWith("tab_")) this.openTab(action.substring("tab_".length()));
                 else if (action.startsWith("dropdown_limit_")) {
@@ -1017,15 +1028,17 @@ public final class DapperMapSettingsPage
         this.sendUpdate(resetBuilder, resetEvents, false);
     }
 
-    /** The admin page's terrain colour dropdown. */
-    private void chooseTerrainColours(String value) {
-        // Admin page only, like the limits: a page draft saved with Apply, dropped on cancel.
-        if (!this.adminMode || this.draftTerrainColours < 0 || value == null) return;
+    /**
+     * The number picked in an admin dropdown, or {@code current} when it can't be used: a player's page,
+     * a draft that isn't loaded (below 0), or a value the dropdown doesn't offer.
+     */
+    private int chosenValue(String value, Set<Integer> offered, int current) {
+        if (!this.adminMode || current < 0 || value == null) return current;
         try {
-            int colours = Integer.parseInt(value);
-            if (this.terrainColourChoices().contains(colours)) this.draftTerrainColours = colours; // Only offered values.
+            int chosen = Integer.parseInt(value);
+            return offered.contains(chosen) ? chosen : current;
         } catch (NumberFormatException ignored) {
-            // Not a value this dropdown offers: keep the draft.
+            return current;
         }
     }
 
@@ -1262,14 +1275,24 @@ public final class DapperMapSettingsPage
 
     /**
      * True when a row's control is unavailable: minimap off, a setting it depends on off (see each
-     * row's {@code requires}), or BetterMap missing.
+     * row's {@code requires}), switched off by the server, or BetterMap missing.
      */
     private boolean isDropdownDisabled(String id, DynamicMinimapSetting settings) {
         if (!settings.enabled) return true;
         Row row = row(id);
         if (row == null) return false;
+        if (this.lockedByServer(id)) return true;
         for (DynamicMinimapSetting.Field field : row.requires) if (field.get(settings) == 0) return true;
         return id.startsWith("bettermap") && !BetterMapIntegration.isAvailable();
+    }
+
+    /**
+     * True for a player's Cave Map row while the server limit has Cave Map off for everyone: their switch
+     * would do nothing. Their own choice stays saved. The admin page still edits the default.
+     */
+    private boolean lockedByServer(String id) {
+        return !this.adminMode && DapperMapConfig.Limit.byPageRow(id) == DapperMapConfig.Limit.CAVES
+                && this.config.isLimited(DapperMapConfig.Limit.CAVES);
     }
 
     private boolean isControlDisabled(String id, DynamicMinimapSetting settings) {
@@ -1310,6 +1333,7 @@ public final class DapperMapSettingsPage
             DapperMap.applyTerrainColours(this.draftTerrainColours);
             this.sessions.redrawAllTerrain();
         }
+        if (this.draftCaveDepth >= 0 && this.draftCaveDepth != this.config.getCaveMapDepth()) DapperMap.applyCaveMapDepth(this.draftCaveDepth);
         if (this.draftLimits == null || Arrays.equals(this.draftLimits, this.config.limits())) return;
         this.config.setLimits(this.draftLimits);
         DapperMap.saveConfig();
@@ -1358,6 +1382,26 @@ public final class DapperMapSettingsPage
                     : this.lang.format("terrain.colours", "{value} colours", "value", value), Integer.toString(value)));
         this.addDropdown(builder, events, index, row, this.description(row.id), entries,
                 Integer.toString(this.draftTerrainColours), "dropdown_");
+    }
+
+    /** Admin dropdown for how far below ground Cave Map starts. */
+    private void caveDepthRow(UICommandBuilder builder, UIEventBuilder events, int index, Row row) {
+        List<DropdownEntryInfo> entries = new ArrayList<>();
+        for (int value : this.caveDepthChoices()) {
+            String label = DapperMapConfig.caveMapDepthText(value, this.lang);
+            entries.add(entry(value == DynamicCaveRenderer.DEFAULT_CAVE_DEPTH
+                    ? this.lang.format("cave_depth.default", "{value} (default)", "value", label) : label, Integer.toString(value)));
+        }
+        this.addDropdown(builder, events, index, row, this.description(row.id), entries,
+                Integer.toString(this.draftCaveDepth), "dropdown_");
+    }
+
+    /** The offered start depths, plus the current one when it was set to another number by command or in the config file. */
+    private TreeSet<Integer> caveDepthChoices() {
+        TreeSet<Integer> values = new TreeSet<>();
+        for (int value : DapperMapConfig.CAVE_DEPTH_CHOICES) values.add(value);
+        values.add(this.config.getCaveMapDepth());
+        return values;
     }
 
     /** The offered colour counts, plus a hand-edited config value so the dropdown can show it. */
@@ -1753,11 +1797,14 @@ public final class DapperMapSettingsPage
         row("limit_resolution", "Max Texture Resolution", Kind.DROPDOWN, null, null, "Highest texture resolution any player's minimap renders at.");
         row("limit_zoom", "Max Zoom Radius", Kind.DROPDOWN, null, null, "Largest zoom radius any player's minimap can show.");
         row("limit_creatures", "Max Creature Markers", Kind.DROPDOWN, null, null, "Most creature markers any player's minimap shows.");
-        row("limit_caves", "Cave Map", Kind.DROPDOWN, null, null,
-                "Allow players' Cave Map setting, or switch the cave view off for everyone.");
         header("section_terrain_images", "TERRAIN IMAGES");
         row(TERRAIN_COLOURS_ROW, "Terrain Colour Reduction", Kind.DROPDOWN, null, null,
                 "Fewer colours make smaller terrain images (less data sent to players) but can shift map colours. Off sends exact colours.");
+        header("section_cave_map", "CAVE MAP");
+        row("limit_caves", "Cave Map", Kind.DROPDOWN, null, null,
+                "Allow players' Cave Map setting, or switch the cave view off for everyone.");
+        row(CAVE_DEPTH_ROW, "Cave Map Start Depth", Kind.DROPDOWN, null, null,
+                "How far below ground players must be before Cave Map starts. Raise it if basements show as caves; lower it for shallow caves.");
         // Info Panel tab: every row but the panel switch needs the panel on.
         addingTab = Tab.INTERFACE;
         row("info_panel", "Info Panel", Kind.TOGGLE, showPanel, null, "Show or hide the Info Panel while keeping the minimap visible.");

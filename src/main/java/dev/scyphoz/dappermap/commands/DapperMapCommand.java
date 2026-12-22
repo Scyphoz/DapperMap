@@ -16,6 +16,7 @@ import com.hypixel.hytale.server.core.universe.world.World;
 import com.hypixel.hytale.server.core.universe.world.storage.EntityStore;
 import dev.scyphoz.dappermap.DapperMap;
 import dev.scyphoz.dappermap.config.DapperMapConfig;
+import dev.scyphoz.dappermap.dynamic.DynamicCaveRenderer;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapColours.Key;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapColours;
 import dev.scyphoz.dappermap.dynamic.DynamicMinimapSetting;
@@ -490,15 +491,16 @@ public class DapperMapCommand extends AbstractPlayerCommand {
                     showHelp(context, "/dappermap admin ", node -> true, lang);
                     context.sendMessage(Message.raw(lang.get("reply.admin.help", "Admin defaults take the same settings and values as the player commands.")));
                     context.sendMessage(Message.raw(lang.format("reply.admin.server", "Server: {usage}", "usage",
-                            "/dappermap admin limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256>] | /dappermap admin stats | /dappermap admin load-shedding on|off")));
+                            "/dappermap admin limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256> | cave-depth <4..64>] | /dappermap admin stats | /dappermap admin load-shedding on|off")));
                 }
                 case "status" -> {
                     for (String line : status(this.sessions.getAdminDefaults(config)))
                         context.sendMessage(Message.raw(lang.format("reply.admin.status", "Admin defaults {line}", "line", line)));
                     context.sendMessage(Message.raw(lang.format("reply.admin.server_status",
-                            "Server limits: {limits}; terrain colours {colours}; load shedding {shedding}.",
+                            "Server limits: {limits}; terrain colours {colours}; Cave Map start depth {depth}; load shedding {shedding}.",
                             "limits", config.describeLimits(lang),
                             "colours", DapperMapConfig.terrainColoursText(config.getTerrainColours(), lang),
+                            "depth", DapperMapConfig.caveMapDepthText(config.getCaveMapDepth(), lang),
                             "shedding", onOff(config.isLoadShedding(), lang))));
                 }
                 case "reset" -> {
@@ -714,18 +716,20 @@ public class DapperMapCommand extends AbstractPlayerCommand {
     }
 
     /**
-     * {@code /dappermap admin limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256>]}. Saves the config and
-     * re-applies the limits to every live minimap; players' saved settings are kept.
+     * {@code /dappermap admin limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> |
+     * colours <off|32..256> | cave-depth <4..64>]}. Saves the config and re-applies the limits to every live minimap; players' saved settings are kept.
      */
     private String adminLimit(String arguments, Lang lang) {
         DapperMapConfig config = DapperMap.config();
         String usage = usage(lang, "/dappermap admin limit speed very-fast|fast|normal|slow|none"
                 + " | resolution <256..1024>|none | zoom <16..256>|none | creatures 16|32|64|none"
-                + " | caves on|off | colours off|" + terrainColourValues());
+                + " | caves on|off | colours off|" + terrainColourValues()
+                + " | cave-depth <" + DynamicCaveRenderer.MIN_CAVE_DEPTH + ".." + DynamicCaveRenderer.MAX_CAVE_DEPTH + ">|default");
         if (arguments.isBlank()) return limitsSummary(config, lang) + ".";
         String[] parts = arguments.toLowerCase(Locale.ROOT).split("\\s+");
         if (parts.length != 2) return usage;
         if (parts[0].equals("colours")) return this.adminTerrainColours(parts[1], usage, lang);
+        if (parts[0].equals("cave-depth")) return adminCaveDepth(parts[1], usage, lang);
         DapperMapConfig.Limit limit = DapperMapConfig.Limit.byCommand(parts[0]);
         if (limit == null) return usage;
         // "none" lifts the limit (its widest value); anything else must be a value the limit accepts.
@@ -738,10 +742,11 @@ public class DapperMapCommand extends AbstractPlayerCommand {
                 "count", this.sessions.limitedPlayerCount());
     }
 
-    /** "DapperMap server limits: ...; terrain colours off" for the limit command's replies. */
+    /** "DapperMap server limits: ...; terrain colours off; Cave Map start depth 10 blocks" for the limit command's replies. */
     private static String limitsSummary(DapperMapConfig config, Lang lang) {
-        return lang.format("reply.limits.summary", "DapperMap server limits: {limits}; terrain colours {colours}",
-                "limits", config.describeLimits(lang), "colours", DapperMapConfig.terrainColoursText(config.getTerrainColours(), lang));
+        return lang.format("reply.limits.summary", "DapperMap server limits: {limits}; terrain colours {colours}; Cave Map start depth {depth}",
+                "limits", config.describeLimits(lang), "colours", DapperMapConfig.terrainColoursText(config.getTerrainColours(), lang),
+                "depth", DapperMapConfig.caveMapDepthText(config.getCaveMapDepth(), lang));
     }
 
     /** "32|64|96|128|192|256": the colour counts the command and the admin page offer. */
@@ -769,6 +774,17 @@ public class DapperMapCommand extends AbstractPlayerCommand {
             DapperMap.applyTerrainColours(colours);
             this.sessions.redrawAllTerrain();
         }
+        return limitsSummary(config, lang) + ".";
+    }
+
+    /** {@code /dappermap admin limit cave-depth <4..64>|default}: how far below ground Cave Map starts. */
+    private static String adminCaveDepth(String value, String usage, Lang lang) {
+        // One to three digits only, so a huge number gives the usage text instead of an error.
+        int blocks = value.equals("default") ? DynamicCaveRenderer.DEFAULT_CAVE_DEPTH
+                : value.matches("[0-9]{1,3}") ? Integer.parseInt(value) : -1;
+        if (blocks < DynamicCaveRenderer.MIN_CAVE_DEPTH || blocks > DynamicCaveRenderer.MAX_CAVE_DEPTH) return usage;
+        DapperMapConfig config = DapperMap.config();
+        if (config.getCaveMapDepth() != blocks) DapperMap.applyCaveMapDepth(blocks);
         return limitsSummary(config, lang) + ".";
     }
 

@@ -85,6 +85,9 @@ row.limit_caves.desc = Permite el ajuste de mapa de cuevas de cada jugador o des
 row.section_terrain_images = IMÁGENES DEL TERRENO
 row.terrain_colours = Reducción de colores
 row.terrain_colours.desc = Menos colores generan imágenes de terreno más pequeñas (menos datos para los jugadores), pero pueden alterar los colores. Desactivado envía los colores exactos.
+row.section_cave_map = MAPA DE CUEVAS
+row.cave_map_depth = Profundidad de inicio
+row.cave_map_depth.desc = A qué profundidad bajo el suelo deben estar los jugadores para que empiece el mapa de cuevas. Auméntala si los sótanos aparecen como cuevas; redúcela para cuevas poco profundas.
 row.info_panel = Panel de información
 row.info_panel.desc = Muestra u oculta el panel de información sin ocultar el minimapa.
 row.panel_position = Posición del panel
@@ -212,6 +215,7 @@ limit.over.tooltip = Este servidor limita este ajuste a {limit}. Tu elección se
 limit.note = {description} Límite del servidor: {limit}.
 terrain.off = Desactivado (colores exactos)
 terrain.colours = {value} colores
+cave_depth.default = {value} (predeterminado)
 
 # === position tab ({x} and {y} are percentages) ===
 
@@ -436,7 +440,7 @@ command.help.desc = Lista los comandos y los valores aceptados
 command.reset.desc = Restablece los ajustes predeterminados
 command.colours.desc = Configura los colores
 command.admin.desc = Configura los valores del servidor para nuevos jugadores de DapperMap
-command.admin.limit.desc = Límites del servidor: limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256>]
+command.admin.limit.desc = Límites del servidor: limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256> | cave-depth <4..64>]
 command.admin.stats.desc = Muestra la carga de DapperMap en el servidor
 command.admin.load-shedding.desc = Activa o desactiva la reducción de carga adaptativa (on|off)
 
@@ -489,10 +493,10 @@ reply.admin.denied = No tienes permiso para gestionar los valores del servidor d
 reply.admin.help = Los valores del servidor admiten los mismos ajustes y valores que los comandos de jugador.
 reply.admin.server = Servidor: {usage}
 reply.admin.status = Valores del servidor: {line}
-reply.admin.server_status = Límites del servidor: {limits}; colores del terreno: {colours}; reducción de carga: {shedding}.
+reply.admin.server_status = Límites del servidor: {limits}; colores del terreno: {colours}; profundidad de inicio del mapa de cuevas: {depth}; reducción de carga: {shedding}.
 reply.admin.reset = Valores del servidor de DapperMap restablecidos a los del mod.
 reply.admin.minimap = Valor del servidor de DapperMap: minimapa {state}.
-reply.limits.summary = Límites del servidor de DapperMap: {limits}; colores del terreno: {colours}
+reply.limits.summary = Límites del servidor de DapperMap: {limits}; colores del terreno: {colours}; profundidad de inicio del mapa de cuevas: {depth}
 reply.limits.players = ({count} jugador(es) limitado(s) ahora).
 reply.shedding.state = Reducción de carga de DapperMap: {state}.
 reply.shedding.active = Reducción de carga de DapperMap: {state} y activa ahora mismo.

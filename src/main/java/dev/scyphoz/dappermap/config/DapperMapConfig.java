@@ -191,6 +191,8 @@ public class DapperMapConfig {
     /** Cave Map: blocks a player's head must be below the ground around them before the cave view starts. */
     private int caveMapDepth = DynamicCaveRenderer.DEFAULT_CAVE_DEPTH;
 
+    /** Start depths the admin page offers; the command and config file accept any whole number from 4 to 64. */
+    public static final int[] CAVE_DEPTH_CHOICES = {4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 64};
     /** Terrain colour reduction choices for the admin page and {@code admin limit colours} (0 = off). */
     public static final int[] TERRAIN_COLOUR_CHOICES = {0, 32, 64, 96, 128, 192, 256};
 
@@ -318,6 +320,14 @@ public class DapperMapConfig {
     public int getTerrainColours() { return normaliseTerrainColours(this.terrainColours); }
     /** Cave Map start depth in blocks below the ground around the player (4..64). */
     public int getCaveMapDepth() { return clamp(this.caveMapDepth, DynamicCaveRenderer.MIN_CAVE_DEPTH, DynamicCaveRenderer.MAX_CAVE_DEPTH); }
+    /** Sets the Cave Map start depth, held within 4..64; callers save the config and update the cave renderer. */
+    public void setCaveMapDepth(int blocks) {
+        this.caveMapDepth = clamp(blocks, DynamicCaveRenderer.MIN_CAVE_DEPTH, DynamicCaveRenderer.MAX_CAVE_DEPTH);
+    }
+    /** "10 blocks" in a player's language. */
+    public static String caveMapDepthText(int blocks, DapperMapUtil.Lang lang) {
+        return lang.format("unit.blocks", blocks + " blocks", "value", blocks);
+    }
     /** Sets the terrain colour reduction (0 = off, else 32..256); callers save the config and update the renderer. */
     public void setTerrainColours(int colours) { this.terrainColours = normaliseTerrainColours(colours); }
     /** 0 (off) or 32..256. */

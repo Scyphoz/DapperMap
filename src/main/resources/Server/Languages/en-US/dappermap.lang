@@ -84,6 +84,9 @@ row.limit_caves.desc = Allow players' Cave Map setting, or switch the cave view 
 row.section_terrain_images = TERRAIN IMAGES
 row.terrain_colours = Terrain Colour Reduction
 row.terrain_colours.desc = Fewer colours make smaller terrain images (less data sent to players) but can shift map colours. Off sends exact colours.
+row.section_cave_map = CAVE MAP
+row.cave_map_depth = Cave Map Start Depth
+row.cave_map_depth.desc = How far below ground players must be before Cave Map starts. Raise it if basements show as caves; lower it for shallow caves.
 row.info_panel = Info Panel
 row.info_panel.desc = Show or hide the Info Panel while keeping the minimap visible.
 row.panel_position = Info Panel Position
@@ -211,6 +214,7 @@ limit.over.tooltip = This server limits this setting to {limit}. Your choice is 
 limit.note = {description} Server limit: {limit}.
 terrain.off = Off (exact colours)
 terrain.colours = {value} colours
+cave_depth.default = {value} (default)
 
 # === position tab ({x} and {y} are percentages) ===
 
@@ -435,7 +439,7 @@ command.help.desc = List commands and accepted values
 command.reset.desc = Reset settings to the defaults
 command.colours.desc = Configure colours
 command.admin.desc = Configure server defaults for new DapperMap players
-command.admin.limit.desc = Server limits: limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256>]
+command.admin.limit.desc = Server limits: limit [speed|resolution|zoom|creatures <value|none> | caves <on|off> | colours <off|32..256> | cave-depth <4..64>]
 command.admin.stats.desc = Show DapperMap server load figures
 command.admin.load-shedding.desc = Turn adaptive load shedding on|off
 
@@ -488,10 +492,10 @@ reply.admin.denied = You do not have permission to manage DapperMap server defau
 reply.admin.help = Admin defaults take the same settings and values as the player commands.
 reply.admin.server = Server: {usage}
 reply.admin.status = Admin defaults {line}
-reply.admin.server_status = Server limits: {limits}; terrain colours {colours}; load shedding {shedding}.
+reply.admin.server_status = Server limits: {limits}; terrain colours {colours}; Cave Map start depth {depth}; load shedding {shedding}.
 reply.admin.reset = DapperMap admin defaults reset to mod defaults.
 reply.admin.minimap = DapperMap admin default: minimap {state}.
-reply.limits.summary = DapperMap server limits: {limits}; terrain colours {colours}
+reply.limits.summary = DapperMap server limits: {limits}; terrain colours {colours}; Cave Map start depth {depth}
 reply.limits.players = ({count} player(s) currently limited).
 reply.shedding.state = DapperMap load shedding is {state}.
 reply.shedding.active = DapperMap load shedding is {state} and currently active.
