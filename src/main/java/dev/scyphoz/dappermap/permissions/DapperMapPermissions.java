@@ -19,9 +19,10 @@ import java.util.Map;
  *       command, as one node.</li>
  * </ul>
  *
- * <p><b>How grants resolve (checked in the 0.7.4 server and LuckPerms 5.5.88).</b> Hytale's
- * built-in provider checks, in each permission set (the player's own, then each group's): a
- * {@code -*} deny, the exact deny ({@code -node}), the exact grant ({@code node}), any deny
+ * <p><b>How grants resolve (checked in the 0.8.3 server; LuckPerms 5.5.88 was checked against
+ * 0.7.4).</b> Hytale's built-in provider checks, in each permission set (the player's own, then
+ * each group's and its parents'): a {@code -*} deny, the exact deny ({@code -node}), the exact
+ * grant ({@code node}), any deny
  * wildcard ({@code -a.*}, {@code -a.b.*}, ...), {@code *}, then any grant wildcard. The first set
  * with an answer decides. So {@code command.display.*} covers every Display setting, an exact
  * {@code -command.display.zoom} still denies zoom, and a player's own grants beat their groups'.

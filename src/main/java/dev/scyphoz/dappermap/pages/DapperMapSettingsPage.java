@@ -914,142 +914,127 @@ public final class DapperMapSettingsPage
         this.previewWorld = store.getExternalData().getWorld();
 
         if (this.adminMode && !this.playerRef.hasPermission(ADMIN_PERMISSION)) return;
-        if ("cancel_settings".equals(action)) {
-            this.closed = true;
-            Player player = store.getComponent(ref, Player.getComponentType());
-            if (player == null) return;
-            if (this.adminMode && this.sessions.adminPageOpenedFromPlayerPage(this.playerRef.getUuid())) {
-                this.sessions.setAdminPageOrigin(this.playerRef.getUuid(), false);
-                player.getPageManager().openCustomPage(ref, store,
-                        new DapperMapSettingsPage(this.playerRef, this.sessions, this.config));
-            } else {
-                if (this.adminMode) this.sessions.setAdminPageOrigin(this.playerRef.getUuid(), false);
-                player.getPageManager().setPage(ref, store, Page.None);
+        if (action == null || action.isEmpty()) return;
+        switch (action) {
+            case "cancel_settings" -> { this.closed = true; this.leavePage(ref, store); }
+            case "apply_settings" -> this.applyDraft(ref, store, event);
+            case "admin_settings" -> this.openAdminPage(ref, store);
+            case "reset_defaults" -> this.resetDraft();
+            case "dropdown_" + TERRAIN_COLOURS_ROW -> this.chooseTerrainColours(event.value);
+            default -> {
+                if (action.startsWith("tab_")) this.openTab(action.substring("tab_".length()));
+                else if (action.startsWith("dropdown_limit_")) {
+                    // Admin page only; changes the page draft, saved with Apply and dropped on cancel.
+                    if (!this.adminMode || this.draftLimits == null) return;
+                    // The dropdown already shows the new value and no other row depends on it,
+                    // so nothing needs sending back to the client.
+                    this.applyLimitDropdown(action.substring("dropdown_".length()), event.value);
+                } else this.changeSetting(action, event);
             }
-            return;
         }
+    }
 
-        if ("apply_settings".equals(action)) {
-            if (this.draftSettings == null) return;
-            this.closed = true;
-            this.reconcileDraft(event);
-            this.draftSettings.normalize();
-            if (this.adminMode) {
-                this.sessions.setAdminDefaults(this.draftSettings.copy());
-                this.saveLimitsIfChanged();
-            } else if (this.draftResetsPlayerOverride && this.hasAllSettingPermissions()) {
-                this.sessions.resetSettings(this.playerRef, this.config);
-            } else {
-                DynamicMinimapSetting live = this.sessions
-                        .getSettings(this.playerRef.getUuid(), this.config).copy();
-                this.sessions.applySettings(this.playerRef,
-                        this.mergePermittedSettings(live, this.draftSettings));
-            }
-            Player player = store.getComponent(ref, Player.getComponentType());
-            if (player == null) return;
-            if (this.adminMode) {
-                boolean fromPlayerPage = this.sessions.adminPageOpenedFromPlayerPage(this.playerRef.getUuid());
-                this.sessions.setAdminPageOrigin(this.playerRef.getUuid(), false);
-                if (fromPlayerPage) {
-                    player.getPageManager().openCustomPage(ref, store,
-                            new DapperMapSettingsPage(this.playerRef, this.sessions, this.config));
-                } else {
-                    player.getPageManager().setPage(ref, store, Page.None);
-                }
-            } else {
-                player.getPageManager().setPage(ref, store, Page.None);
-            }
-            return;
+    /** Closes this page. An admin page opened from the player's own page goes back to that one. */
+    private void leavePage(Ref<EntityStore> ref, Store<EntityStore> store) {
+        Player player = store.getComponent(ref, Player.getComponentType());
+        if (player == null) return;
+        boolean backToPlayerPage = this.adminMode && this.sessions.adminPageOpenedFromPlayerPage(this.playerRef.getUuid());
+        if (this.adminMode) this.sessions.setAdminPageOrigin(this.playerRef.getUuid(), false);
+        if (backToPlayerPage) player.getPageManager().openCustomPage(ref, store,
+                new DapperMapSettingsPage(this.playerRef, this.sessions, this.config));
+        else player.getPageManager().setPage(ref, store, Page.None);
+    }
+
+    /** Apply: saves the draft (as the server defaults on the admin page) and closes the page. */
+    private void applyDraft(Ref<EntityStore> ref, Store<EntityStore> store, PageEvent event) {
+        if (this.draftSettings == null) return;
+        this.closed = true;
+        this.reconcileDraft(event);
+        this.draftSettings.normalize();
+        if (this.adminMode) {
+            this.sessions.setAdminDefaults(this.draftSettings.copy());
+            this.saveLimitsIfChanged();
+        } else if (this.draftResetsPlayerOverride && this.hasAllSettingPermissions()) {
+            this.sessions.resetSettings(this.playerRef, this.config);
+        } else {
+            DynamicMinimapSetting live = this.sessions
+                    .getSettings(this.playerRef.getUuid(), this.config).copy();
+            this.sessions.applySettings(this.playerRef,
+                    this.mergePermittedSettings(live, this.draftSettings));
         }
+        this.leavePage(ref, store);
+    }
 
-        if ("admin_settings".equals(action)) {
-            if (!this.playerRef.hasPermission(ADMIN_PERMISSION)) return;
-            this.closed = true;
-            this.sessions.setAdminPageOrigin(this.playerRef.getUuid(), true);
-            Player player = store.getComponent(ref, Player.getComponentType());
-            if (player != null) player.getPageManager().openCustomPage(ref, store,
-                    new DapperMapSettingsPage(this.playerRef, this.sessions, this.config, true));
-            return;
+    /** Opens the admin page on top of the player's own page. */
+    private void openAdminPage(Ref<EntityStore> ref, Store<EntityStore> store) {
+        if (!this.playerRef.hasPermission(ADMIN_PERMISSION)) return;
+        this.closed = true;
+        this.sessions.setAdminPageOrigin(this.playerRef.getUuid(), true);
+        Player player = store.getComponent(ref, Player.getComponentType());
+        if (player != null) player.getPageManager().openCustomPage(ref, store,
+                new DapperMapSettingsPage(this.playerRef, this.sessions, this.config, true));
+    }
+
+    /** Switches to another tab, redrawing the list and, when needed, the preview. */
+    private void openTab(String id) {
+        Tab requested = Tab.find(id);
+        if (requested == null || requested == this.activeTab || !this.canOpenTab(requested)) return;
+        boolean previewModeChanged = (this.activeTab == Tab.POSITION) != (requested == Tab.POSITION);
+        this.activeTab = requested;
+        DynamicMinimapSetting current = this.draftSettings;
+        UICommandBuilder navBuilder = new UICommandBuilder();
+        UIEventBuilder navEvents = new UIEventBuilder();
+        this.renderList(navBuilder, navEvents, current);
+        // The hidden colour and position editors are already in sync: every action that changes
+        // colours or position refreshes them (and build/reset send a full refresh).
+        if (previewModeChanged) this.updatePreview(navBuilder, current);
+        this.updateTabVisibility(navBuilder);
+        this.updateEditorAvailability(navBuilder, current);
+        this.updateNavigationLabels(navBuilder);
+        this.sendUpdate(navBuilder, navEvents, false);
+    }
+
+    /** Reset: puts the draft back to its defaults, leaving settings the player may not change. */
+    private void resetDraft() {
+        if (!this.hasSettingPermission(SettingPermissions.RESET)) return;
+        DynamicMinimapSetting reset = this.adminMode
+                ? DynamicMinimapSetting.fromConfig(this.config)
+                : this.sessions.getAdminDefaults(this.config).copy();
+        DynamicMinimapSetting current = this.draftSettings == null
+                ? this.sessions.getSettings(this.playerRef.getUuid(), this.config).copy()
+                : this.draftSettings.copy();
+        this.draftSettings = this.adminMode
+                ? reset.copy() : this.mergePermittedSettings(current, reset);
+        this.draftResetsPlayerOverride = !this.adminMode && this.hasAllSettingPermissions();
+        reset = this.draftSettings;
+        UICommandBuilder resetBuilder = new UICommandBuilder();
+        UIEventBuilder resetEvents = new UIEventBuilder();
+        this.renderList(resetBuilder, resetEvents, reset);
+        this.refreshColourEditor(resetBuilder, reset, true);
+        this.updatePositionEditor(resetBuilder, reset, true);
+        this.updatePreview(resetBuilder, reset);
+        this.updateEditorAvailability(resetBuilder, reset);
+        this.sendUpdate(resetBuilder, resetEvents, false);
+    }
+
+    /** The admin page's terrain colour dropdown. */
+    private void chooseTerrainColours(String value) {
+        // Admin page only, like the limits: a page draft saved with Apply, dropped on cancel.
+        if (!this.adminMode || this.draftTerrainColours < 0 || value == null) return;
+        try {
+            int colours = Integer.parseInt(value);
+            if (this.terrainColourChoices().contains(colours)) this.draftTerrainColours = colours; // Only offered values.
+        } catch (NumberFormatException ignored) {
+            // Not a value this dropdown offers: keep the draft.
         }
+    }
 
-        if (action == null || action.isEmpty()) {
-            return;
-        }
-
-        if (action.startsWith("tab_")) {
-            Tab requested = Tab.find(action.substring("tab_".length()));
-            if (requested == null || requested == this.activeTab || !this.canOpenTab(requested)) return;
-            boolean previewModeChanged = (this.activeTab == Tab.POSITION) != (requested == Tab.POSITION);
-            this.activeTab = requested;
-            DynamicMinimapSetting current = this.draftSettings;
-            UICommandBuilder navBuilder = new UICommandBuilder();
-            UIEventBuilder navEvents = new UIEventBuilder();
-            this.renderList(navBuilder, navEvents, current);
-            // The hidden colour and position editors are already in sync: every action that changes
-            // colours or position refreshes them (and build/reset send a full refresh).
-            if (previewModeChanged) this.updatePreview(navBuilder, current);
-            this.updateTabVisibility(navBuilder);
-            this.updateEditorAvailability(navBuilder, current);
-            this.updateNavigationLabels(navBuilder);
-            this.sendUpdate(navBuilder, navEvents, false);
-            return;
-        }
-
-        if ("reset_defaults".equals(action)) {
-            if (!this.hasSettingPermission(SettingPermissions.RESET)) return;
-            DynamicMinimapSetting reset = this.adminMode
-                    ? DynamicMinimapSetting.fromConfig(this.config)
-                    : this.sessions.getAdminDefaults(this.config).copy();
-            DynamicMinimapSetting current = this.draftSettings == null
-                    ? this.sessions.getSettings(this.playerRef.getUuid(), this.config).copy()
-                    : this.draftSettings.copy();
-            this.draftSettings = this.adminMode
-                    ? reset.copy() : this.mergePermittedSettings(current, reset);
-            this.draftResetsPlayerOverride = !this.adminMode && this.hasAllSettingPermissions();
-            reset = this.draftSettings;
-            UICommandBuilder resetBuilder = new UICommandBuilder();
-            UIEventBuilder resetEvents = new UIEventBuilder();
-            this.renderList(resetBuilder, resetEvents, reset);
-            this.refreshColourEditor(resetBuilder, reset, true);
-            this.updatePositionEditor(resetBuilder, reset, true);
-            this.updatePreview(resetBuilder, reset);
-            this.updateEditorAvailability(resetBuilder, reset);
-            this.sendUpdate(resetBuilder, resetEvents, false);
-            return;
-        }
-
-        if (("dropdown_" + TERRAIN_COLOURS_ROW).equals(action)) {
-            // Admin page only, like the limits: a page draft saved with Apply, dropped on cancel.
-            if (!this.adminMode || this.draftTerrainColours < 0 || event.value == null) return;
-            try {
-                int value = Integer.parseInt(event.value);
-                if (this.terrainColourChoices().contains(value)) this.draftTerrainColours = value; // Only offered values.
-            } catch (NumberFormatException ignored) {
-                // Not a value this dropdown offers: keep the draft.
-            }
-            return;
-        }
-
-        if (action.startsWith("dropdown_limit_")) {
-            // Admin page only; changes the page draft, saved with Apply and dropped on cancel.
-            if (!this.adminMode || this.draftLimits == null) return;
-            // The dropdown already shows the new value and no other row depends on it,
-            // so nothing needs sending back to the client.
-            this.applyLimitDropdown(action.substring("dropdown_".length()), event.value);
-            return;
-        }
-
+    /** Changes one draft setting and sends back the parts of the page that it affects. */
+    private void changeSetting(String action, PageEvent event) {
         DynamicMinimapSetting settings = this.draftSettings;
         if (settings == null) return;
 
         if (!this.actionAllowed(action)) return;
-
-        // Set for toggle/dropdown changes so the reply can update just that row when possible.
-        String rowId = null;
-        boolean[] disabledBefore = null;
-        List<String> entriesBefore = null;
-        // Position before a slider move: only the 3x3 grid's selection may need re-sending.
-        int previousX = settings.hudPositionX, previousY = settings.hudPositionY;
 
         if (!settings.enabled
                 && !"toggle_enabled".equals(action)
@@ -1060,77 +1045,37 @@ public final class DapperMapSettingsPage
         }
 
         if (action.startsWith("area_") || action.startsWith("scale_")) {
-            // Font/Marker Size: the area's own permission is checked in handleSizeEvent.
-            UICommandBuilder sizeUi = new UICommandBuilder();
-            if (this.handleSizeEvent(sizeUi, action, event, settings)) {
-                this.draftResetsPlayerOverride = false;
-                this.updatePreview(sizeUi, settings);
-            }
-            if (sizeUi.getCommands().length > 0) this.sendUpdate(sizeUi, new UIEventBuilder(), false);
+            this.changeSize(action, event, settings);
+            return;
+        }
+        if ("colour_target".equals(action)) {
+            this.selectColour(event.target, settings);
             return;
         }
 
-        if (action.startsWith("position_") && !action.startsWith("position_slider_")) {
-            String[] parts = action.split("_");
-            if (parts.length != 3) return;
-            try {
-                settings.hudPositionX = clampPercent(Integer.parseInt(parts[1]));
-                settings.hudPositionY = clampPercent(Integer.parseInt(parts[2]));
-            } catch (NumberFormatException ignored) {
-                return;
-            }
-        } else if ("position_slider_x".equals(action)) {
-            int value = clampPercent(event.sliderValue);
-            if (settings.hudPositionX == value) return;
-            settings.hudPositionX = value;
-        } else if ("position_slider_y".equals(action)) {
-            int value = clampPercent(event.sliderValue);
-            if (settings.hudPositionY == value) return;
-            settings.hudPositionY = value;
-        } else if ("colour_target".equals(action)) {
-            Key key = Key.find(event.target);
-            if (key == null || !this.colourKeys().contains(key)) return;
-            this.selectedColour = key;
-            UICommandBuilder colourUi = new UICommandBuilder();
-            this.refreshColourEditor(colourUi, settings, true);
-            this.sendUpdate(colourUi, new UIEventBuilder(), false);
-            return;
-        } else if ("colour_value".equals(action)) {
-            if (event.colour == null) return;
-            int rgb = DapperMapUtil.rgb(event.colour);
-            if (settings.colours.rgb(this.selectedColour) == rgb) return;
-            settings.colours = settings.colours.with(this.selectedColour, rgb);
-        } else if ("colour_reset".equals(action)) {
-            settings.colours = settings.colours.reset(this.selectedColour);
-        } else if ("colour_reset_all".equals(action)) {
-            // Only the colours this player may change; locked ones keep their value.
-            if (this.adminMode) settings.colours = new DynamicMinimapColours();
-            else settings.colours = SettingPermissions.resetColours(this::hasSettingPermission, settings.colours);
-        } else if (action.startsWith("toggle_")) {
+        // Set for toggle/dropdown changes so the reply can update just that row when possible.
+        String rowId = null;
+        boolean[] disabledBefore = null;
+        List<String> entriesBefore = null;
+        // Position before a slider move: only the 3x3 grid's selection may need re-sending.
+        int previousX = settings.hudPositionX, previousY = settings.hudPositionY;
+
+        if (action.startsWith("toggle_")) {
             rowId = action.substring("toggle_".length());
             disabledBefore = this.disabledRows(settings);
-            applyToggle(
-                    settings,
-                    action.substring("toggle_".length())
-            );
-
+            applyToggle(settings, rowId);
         } else if (action.startsWith("dropdown_")) {
-            // Ignore ids that are not dropdown rows (a malformed or forged event must not throw).
-            if (!DROPDOWN_IDS.contains(action.substring("dropdown_".length()))) return;
-            // Cheap value check first; the entry list is only built when the value is unchanged.
-            if (event.value != null && event.value.equals(dropdownValue(action.substring("dropdown_".length()), settings))
-                    && dropdownEntries(action.substring("dropdown_".length()), settings).stream()
-                    .anyMatch(entry -> entry.value().equals(event.value))) return;
             rowId = action.substring("dropdown_".length());
+            // Ignore ids that are not dropdown rows (a malformed or forged event must not throw).
+            if (!DROPDOWN_IDS.contains(rowId)) return;
+            // Cheap value check first; the entry list is only built when the value is unchanged.
+            if (event.value != null && event.value.equals(dropdownValue(rowId, settings))
+                    && dropdownEntries(rowId, settings).stream()
+                    .anyMatch(entry -> entry.value().equals(event.value))) return;
             disabledBefore = this.disabledRows(settings);
             entriesBefore = this.entryValues(rowId, settings);
-            applyDropdown(
-                    settings,
-                    action.substring("dropdown_".length()),
-                    event.value
-            );
-
-        } else {
+            applyDropdown(settings, rowId, event.value);
+        } else if (!this.changePositionOrColour(action, event, settings)) {
             return;
         }
 
@@ -1165,6 +1110,63 @@ public final class DapperMapSettingsPage
         if (builder.getCommands().length > 0 || events.getEvents().length > 0) {
             this.sendUpdate(builder, events, false);
         }
+    }
+
+    /** Moves the HUD or changes a colour in the draft. False when nothing changed or the action is unknown. */
+    private boolean changePositionOrColour(String action, PageEvent event, DynamicMinimapSetting settings) {
+        if (action.startsWith("position_") && !action.startsWith("position_slider_")) {
+            String[] parts = action.split("_");
+            if (parts.length != 3) return false;
+            try {
+                settings.hudPositionX = clampPercent(Integer.parseInt(parts[1]));
+                settings.hudPositionY = clampPercent(Integer.parseInt(parts[2]));
+            } catch (NumberFormatException ignored) {
+                return false;
+            }
+        } else if ("position_slider_x".equals(action)) {
+            int value = clampPercent(event.sliderValue);
+            if (settings.hudPositionX == value) return false;
+            settings.hudPositionX = value;
+        } else if ("position_slider_y".equals(action)) {
+            int value = clampPercent(event.sliderValue);
+            if (settings.hudPositionY == value) return false;
+            settings.hudPositionY = value;
+        } else if ("colour_value".equals(action)) {
+            if (event.colour == null) return false;
+            int rgb = DapperMapUtil.rgb(event.colour);
+            if (settings.colours.rgb(this.selectedColour) == rgb) return false;
+            settings.colours = settings.colours.with(this.selectedColour, rgb);
+        } else if ("colour_reset".equals(action)) {
+            settings.colours = settings.colours.reset(this.selectedColour);
+        } else if ("colour_reset_all".equals(action)) {
+            // Only the colours this player may change; locked ones keep their value.
+            if (this.adminMode) settings.colours = new DynamicMinimapColours();
+            else settings.colours = SettingPermissions.resetColours(this::hasSettingPermission, settings.colours);
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    /** Font Size and Marker Size: picks the area to edit, or changes the picked area's size. */
+    private void changeSize(String action, PageEvent event, DynamicMinimapSetting settings) {
+        // Font/Marker Size: the area's own permission is checked in handleSizeEvent.
+        UICommandBuilder sizeUi = new UICommandBuilder();
+        if (this.handleSizeEvent(sizeUi, action, event, settings)) {
+            this.draftResetsPlayerOverride = false;
+            this.updatePreview(sizeUi, settings);
+        }
+        if (sizeUi.getCommands().length > 0) this.sendUpdate(sizeUi, new UIEventBuilder(), false);
+    }
+
+    /** Shows another colour in the colour editor. */
+    private void selectColour(String target, DynamicMinimapSetting settings) {
+        Key key = Key.find(target);
+        if (key == null || !this.colourKeys().contains(key)) return;
+        this.selectedColour = key;
+        UICommandBuilder colourUi = new UICommandBuilder();
+        this.refreshColourEditor(colourUi, settings, true);
+        this.sendUpdate(colourUi, new UIEventBuilder(), false);
     }
 
     /** Disabled state of every row on the current tab, matching renderList's rules. */

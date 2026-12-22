@@ -991,78 +991,8 @@ public final class DynamicMinimapSession {
             double x = position.x();
             double y = position.y();
             double z = position.z();
-            // PlayerReady on a live session (world join / resetPlayer): rebuild the client HUD in place.
-            boolean resync = this.clientResyncPending;
-            this.clientResyncPending = false;
-            boolean worldSwitch = lastObservedWorld != null && lastObservedWorld != world;
-            // The PlayerReady that belongs to a world join (it can arrive a tick before or after
-            // the tick that sees the new world) keeps the client's images. Any other PlayerReady
-            // is Universe.resetPlayer, which can wipe them: that one still resets everything.
-            boolean joinReady = resync && (worldSwitch || world == this.awaitingReadyWorld);
-            if (resync) this.awaitingReadyWorld = null;
-            else if (worldSwitch) this.awaitingReadyWorld = world;
-            boolean clientWiped = resync && !joinReady;
-            boolean worldChanged = worldSwitch || resync;
-            boolean teleported = lastObservedWorld != null
-                    && (worldChanged
-                    || (x - lastObservedX) * (x - lastObservedX) + (z - lastObservedZ) * (z - lastObservedZ)
-                    > TELEPORT_DISTANCE_SQUARED);
-            lastObservedWorld = world;
-            lastObservedX = x;
-            lastObservedZ = z;
-            if (teleported) {
-                // Any teleport: the map recentres on the new spot (fresh terrain, edge positions
-                // and marker scan). Renders still in flight for the old spot are discarded.
-                this.edgeTracker.clear();
-                this.forceTerrainRender();
-                this.deliveredSequence = this.renderSequence.incrementAndGet();
-                if (worldChanged) {
-                    // The HUD is rebuilt for the new world (or after a resync). A same-world
-                    // teleport keeps the client's images (verified in 0.6.8 and 0.7.0), and a
-                    // world change is treated the same way: images already sent (masks, frames,
-                    // locator, marker and creature icons) are not sent again, saving ~100-250 KB
-                    // and a common-asset rebuild per world change. Only Universe.resetPlayer
-                    // (a PlayerReady without a world join) forgets them and re-sends everything.
-                    if (clientWiped) {
-                        this.invalidateMarkerAssets();
-                        DynamicAssetPublisher.clear(this.uuid);
-                        this.resetSelfArrows();
-                    }
-                    this.dropShownTerrain();
-                    if (this.hud != null) this.hud.invalidateVisualAssets();
-                    this.lastSelfBucket = -1;
-                    if (this.hud != null) this.hud.invalidateMarkerSlots();
-                    // Creature references from the old world would keep its entity store alive.
-                    this.threatCache.clear();
-                    this.pendingMemories.clear();
-                    this.creatureIconKeys.clear();
-                    this.playerIconKeys.clear();
-                    // The Cave Map image cache is shared by every player: leave it (it is bounded,
-                    // reused by other players, and a removed world's images are dropped) instead.
-                    this.worldPending.clear();
-                    if (this.hud != null) this.hud.detach();
-                    this.hud = null;
-                    this.lastCaveView = null;
-                    this.caveRedrawPending = false; // The new world's first render is forced anyway.
-                    this.caveTracker.reset(); // Cave Map starts on the surface in the new world.
-                    this.trackedCaveView = null;
-                    this.lastCaveCheckMs = 0L; // Check for a cave straight away in the new world.
-                    this.cachedMarkers = new ArrayList<>();
-                    this.cachedWorldMapMarkers = List.of();
-                    this.emptyWorldMapScans = 0;
-                    this.worldMapPass = null; // Its markers belong to the old world.
-                    this.alertStarts.clear(); // A world change shows alerts again, as Hytale's compass does.
-                }
-                this.lastMarkerMs = 0L;
-                this.lastWorldMapScanMs = 0L;
-                this.stableWorldMapScans = 0; // Teleports (incl. respawn) bring new markers: scan fast again.
-            }
-            // Use the head (camera) yaw, as Hytale's compass and world map do. The body yaw
-            // only follows once the view turns ~45° past it, which made the locator start
-            // late and point up to 45° away from the real view direction.
-            HeadRotation head = store.getComponent(ref, HeadRotation.getComponentType());
-            Rotation3f rotation = head != null ? head.getRotation() : transform.getRotation();
-            double yaw = rotation == null ? Double.NaN : (double)rotation.yaw();
+            this.noticeMove(world, x, z);
+            double yaw = headYaw(store, ref, transform);
             if (!this.settings.enabled) {
                 if (this.hud != null && this.hud.isShown()) {
                     this.hud.removeFromClient();
@@ -1075,235 +1005,21 @@ public final class DynamicMinimapSession {
             if (this.hud == null || !this.hud.isShown()) {
                 return;
             }
-            // Hytale sends no event when a player changes the game language; it only updates
-            // PlayerRef's language. One string comparison per tick (usually the same object) spots
-            // it, and the HUD's headings, letters and readouts are switched in place.
-            String language = this.playerRef.getLanguage();
-            if (!Objects.equals(language, this.hudLanguage)) this.applyLanguage(language);
-
-            if (this.settings.textureResolution != this.builtTextureResolution) {
-                this.builtTextureResolution = this.settings.textureResolution;
-                this.hud.setTextureResolution(this.settings.textureResolution);
-
-                // Resolution changes only the raster assets. Keep the mounted
-                // HUD tree and invalidate the terrain image for a clean rerender.
-                // Force a genuinely fresh, player-centred terrain render. Keeping the
-                // previous buffer centre can leave needsTerrain false until the next
-                // signature/recenter event, making the resolution control appear inert.
-                this.forceTerrainRender();
-                this.dropShownTerrain();
-            }
-
-            if (this.terrainRedrawRequested) {
-                // Server-wide image option changed: a fresh render picks it up (the HUD stays as is).
-                this.terrainRedrawRequested = false;
-                this.forceTerrainRender();
-            }
-
-            if (this.settings.sizePixels != this.builtSize) {
-                this.builtSize = this.settings.sizePixels;
-                this.hud.setMapSize(this.settings.sizePixels);
-
-                // Logical size changes pixels-per-block and buffer dimensions.
-                // Invalidate the old terrain buffer and let the normal render
-                // path create a fresh one without recreating the Custom HUD.
-                this.forceTerrainRender();
-                this.dropShownTerrain();
-                this.lastMarkerMs = 0L;
-            }
-
-            // Layout settings: each HUD setter returns at once when its value is unchanged, and
-            // queues one layout rebuild (applyPendingLayout below) when it did change.
-            DynamicMinimapSetting settings = this.settings;
-            this.hud.setInterfaceScale(settings.interfaceScalePercent);
-            this.hud.setInfoPanelEnabled(settings.infoPanelEnabled);
-            this.hud.setLayoutPosition(settings.hudPositionX, settings.hudPositionY, settings.infoPanelPosition);
-            this.hud.setInfoTextAlignment(settings.infoPanelTextAlignment);
-            this.hud.setInfoVisibility(settings.showCoordinates, settings.showCompass, settings.showClock, settings.showBiome, settings.showLocalTime);
-            this.hud.setPanelFontSizes(settings.fontTitle, settings.fontHeadings, settings.fontValues);
-            this.hud.setArrowSize(settings.markerArrow);
-
+            this.applyHudSettings();
             long now = System.currentTimeMillis();
-            // Cave Map (DapperMap's own cave view while underground), checked at most every
-            // CAVE_CHECK_MS rather than on every tick (up to 40 times a second).
-            // The underground state is tracked even while Cave Map is off (one heightmap read in the
-            // open, up to 25 under cover, no block reads), so turning it on starts from where the
-            // player really is instead of from the surface.
-            if (now - this.lastCaveCheckMs >= CAVE_CHECK_MS) {
-                this.lastCaveCheckMs = now;
-                // BetterMap's cave colours when its integration is on (null if they can't be read).
-                boolean useBetterMapPalette = this.settings.betterMapEnabled && BetterMapIntegration.cavePalette() != null;
-                this.trackedCaveView = this.caveTracker.update(world, x, y, z, this.settings, useBetterMapPalette);
-            } else if (this.settings.caveMap && this.trackedCaveView != null) {
-                // Between checks: a zoom, shape, rotation or resolution change applies at once, so
-                // the first redraw already covers the right area (settings only, no world reads).
-                this.trackedCaveView = this.caveTracker.refresh(this.settings);
-            }
-            DynamicCaveRenderer.View caveView = this.settings.caveMap ? this.trackedCaveView : null;
-            boolean caveChanged = !Objects.equals(caveView, this.lastCaveView);
-            if (caveChanged) {
-                // Surface map <-> Cave Map (not just a new reference height or zoom inside a cave).
-                boolean sourceSwitched = (caveView == null) != (this.lastCaveView == null);
-                this.lastCaveView = caveView;
-                this.lastSignatureMs = 0L;
-                this.bufferComplete = false;
-                this.caveRedrawPending = true; // Redraw until a frame for this view is shown.
-                if (sourceSwitched) {
-                    this.lastTerrainMs = 0L; // Switch now, without waiting for the render gap.
-                    // The new image can match one shown minutes ago (Cave Map at the same spot):
-                    // send it again under a fresh slot rather than point the HUD at an old one.
-                    this.terrainPublications.forgetSent();
-                    // Player-up: stop turning the old map's image (in-flight turns are dropped too).
-                    this.rotationSource = null;
-                    this.rotationSequence.incrementAndGet();
-                }
-            }
-            if (this.settings.compassMarkings() != this.builtCompassMarkings) {
-                // Letters, edge dashes or cardinal dashes switched: redraw the ring once.
-                this.builtCompassMarkings = this.settings.compassMarkings();
-                // Edge markers keep clear of the letters only where they are: re-place them now.
-                this.edgeTracker.clear();
-                this.lastMarkerMs = 0L;
-                this.hud.setCompassMarkings(this.settings.showCompassLetters,
-                        this.settings.showCompassDashes, this.settings.showCardinalDashes, this.settings.fontCompass);
-            }
-            if (!this.settings.colours.equals(this.renderedColours)) {
-                this.renderedColours = this.settings.colours;
-                this.resetSelfArrows();
-                this.invalidateMarkerAssets();
-                this.lastSelfBucket = -1;
-                this.lastMarkerMs = 0L;
-                this.updateRotatingFrame(Math.max(0, this.lastMapRotationBucket));
-                this.hud.setColours(this.renderedColours);
-            }
-            // One overlay publish and one layout rebuild for all of this tick's setting changes.
-            this.hud.applyPendingLayout();
+            DynamicCaveRenderer.View caveView = this.updateCaveView(world, x, y, z, now);
+            this.applyLookSettings();
+            if (this.pausedForOpenPage(player)) return;
 
-            // Switching creature/player dots or icons, the hostile-only filter or player helmets
-            // rescans markers straight away.
-            if (this.settings.creatureIcons != this.builtCreatureIcons
-                    || this.settings.hostileCreaturesOnly != this.builtHostileOnly
-                    || this.settings.memoryHints != this.builtMemoryHints
-                    || this.settings.critterFilter != this.builtCritterFilter
-                    || this.settings.playerIcons != this.builtPlayerIcons
-                    || this.settings.playerIconHelmets != this.builtPlayerHelmets
-                    || this.settings.dynamicCreatureSize != this.builtDynamicCreatureSize) {
-                this.builtCreatureIcons = this.settings.creatureIcons;
-                this.builtHostileOnly = this.settings.hostileCreaturesOnly;
-                this.builtMemoryHints = this.settings.memoryHints;
-                this.builtCritterFilter = this.settings.critterFilter;
-                this.builtPlayerIcons = this.settings.playerIcons;
-                this.builtPlayerHelmets = this.settings.playerIconHelmets;
-                this.builtDynamicCreatureSize = this.settings.dynamicCreatureSize;
-                this.lastMarkerMs = 0L;
-            }
-
-
-            // The client hides every custom HUD while a page is open (DapperMap's settings,
-            // other mods' pages and Hytale's own were all checked). Pause the map's work then:
-            // no creature scan, marker projection, terrain or rotation render, pan or readouts.
-            // Settings changes above still apply, so closing a page shows them straight away.
-            // A DapperMap settings page previewing live keeps the map running (with its draft).
-            if (player != null && player.getPageManager().getCustomPage() != null && this.previewListener == null) {
-                this.pausedForPage = true;
-                this.rotationCatchUp = false;
-                this.hud.flushPendingVisuals(this.settings.updateSpeed);
-                return;
-            }
-            if (this.pausedForPage) {
-                // Page closed: refresh markers, terrain check and heading at once.
-                this.pausedForPage = false;
-                this.lastMarkerMs = 0L;
-                this.lastSignatureMs = 0L;
-                this.lastRotationRequestMs = 0L;
-            }
-
-            if (this.settings.rotationMode != this.builtRotationMode) {
-                this.builtRotationMode = this.settings.rotationMode;
-                // Changing mode also changes raster quality. Force new terrain;
-                // the previous decoded source must not survive the transition.
-                this.rotationSource = null;
-                this.forceTerrainRender();
-                this.lastMapRotationBucket = -1;
-                this.lastSelfBucket = -1;
-                this.lastMarkerMs = 0L;
-                this.cachedMarkers = new ArrayList<>();
-            }
-
+            this.applyRotationMode();
             int mapRotationBucket = this.settings.isPlayerUp()
                     ? DynamicMinimapRenderer.rotationBucketForYaw(yaw)
                     : 0;
-
-            if (mapRotationBucket != this.lastMapRotationBucket
-                    && now - this.lastRotationRequestMs >= this.settings.rotationIntervalMs()) {
-                // Pace from the previous request so render time is not added on top of the
-                // interval; only one rotation render is ever in flight (coalesced). While turning
-                // a reduced frame is sent (about 40% of the bytes); a sharp one follows once the
-                // heading has been steady for ROTATION_SETTLE_MS.
-                if (this.scheduleRotationOnly(world, yaw, mapRotationBucket, true)) {
-                    this.lastRotationRequestMs = now;
-                }
-
-                // The cached markers are projected again when the rotated terrain arrives.
-            } else if (this.displayedRotationReduced && mapRotationBucket == this.lastMapRotationBucket
-                    && now - this.lastRotationRequestMs >= ROTATION_SETTLE_MS) {
-                // The turn has ended on a reduced frame: replace it with a sharp one.
-                if (this.scheduleRotationOnly(world, yaw, mapRotationBucket, false)) {
-                    this.lastRotationRequestMs = now;
-                }
-            }
-
+            this.turnMap(world, yaw, mapRotationBucket, now);
             this.updateSelfArrow(yaw);
             double pixelsPerBlock = DynamicMinimapRenderer.pixelsPerBlock(this.settings);
             int bufferPixels = this.hud.bufferPixels();
-            int mapCenter = this.settings.sizePixels / 2;
-            double panMargin = (double)DynamicMinimapRenderer.panMarginPixels(this.settings);
-            boolean signatureChanged = this.signatureChangedPending;
-            // No probe while a redraw is already due or rendering: it could not add anything, and a
-            // result arriving during a terrain render is discarded anyway.
-            if (!Double.isNaN(this.bufferCenterX) && !signatureChanged && !this.renderBusy("terrain")
-                    && now - this.lastSignatureMs > this.settings.signatureIntervalMs()) {
-                this.lastSignatureMs = now;
-                this.scheduleSignatureCheck(world, this.bufferCenterX, this.bufferCenterZ, caveView);
-            }
-
-            boolean noBuffer = Double.isNaN(this.bufferCenterX);
-            double recenterFraction = this.settings.isPlayerUp() ? 0.35D : 0.8D;
-            // Cave Map draws only the area the HUD shows plus a margin: recenter before the
-            // player gets three quarters of the way across that margin.
-            double caveRecenter = caveView != null ? caveView.marginBlocks() * 0.75D : Double.MAX_VALUE;
-            boolean needsRecenter = !noBuffer
-                    && (Math.abs(x - this.bufferCenterX) * pixelsPerBlock
-                    > panMargin * recenterFraction
-                    || Math.abs(z - this.bufferCenterZ) * pixelsPerBlock
-                    > panMargin * recenterFraction
-                    || Math.abs(x - this.bufferCenterX) > caveRecenter
-                    || Math.abs(z - this.bufferCenterZ) > caveRecenter);
-            boolean warmupRetry = !this.bufferComplete && now < this.warmupUntilMs && !noBuffer && now - this.lastTerrainMs >= 1000L;
-            boolean needsTerrain = noBuffer || needsRecenter || signatureChanged || warmupRetry || this.caveRedrawPending;
-            // A redraw due only to changed terrain waits the longer refresh gap: Hytale 0.8 rebuilds
-            // changed chunk images every second (building, farms, flowing water), and each redraw
-            // resends the whole terrain image. The change stays pending until then.
-            boolean refreshOnly = signatureChanged && !(noBuffer || needsRecenter || warmupRetry || this.caveRedrawPending);
-            long terrainGap = refreshOnly ? this.settings.terrainRefreshIntervalMs() : this.settings.terrainIntervalMs();
-            if (needsTerrain && now - this.lastTerrainMs >= terrainGap) {
-                if (noBuffer || needsRecenter) {
-                    this.warmupUntilMs = now + 15000L;
-                    this.bufferComplete = false;
-                }
-
-                if (this.scheduleTerrainRender(world, x, z, yaw, caveView)) {
-                    this.lastTerrainMs = now;
-                    this.signatureChangedPending = false;
-                } else if (!this.renderBusy("terrain")) {
-                    // Render pool full: retry in about 250 ms rather than on every tick.
-                    this.lastTerrainMs = now - this.settings.terrainIntervalMs() + 250L;
-                }
-            } else if (!noBuffer) {
-                int[] pan = panOffset(x, z, this.bufferCenterX, this.bufferCenterZ, pixelsPerBlock,
-                        bufferPixels, mapCenter, this.acceptedMapAngle(yaw));
-                this.hud.pan(pan[0], pan[1]);
-            }
+            this.updateTerrain(world, x, z, yaw, caveView, pixelsPerBlock, bufferPixels, now);
 
             if (!Double.isNaN(this.bufferCenterX)
                     && now - this.lastMarkerMs >= this.settings.markerIntervalMs()) {
@@ -1312,15 +1028,7 @@ public final class DynamicMinimapSession {
                 this.projectCachedMarkers(pixelsPerBlock, bufferPixels, yaw);
             }
 
-            boolean panel = this.settings.infoPanelShown();
-            String coords = panel && this.settings.showCoordinates ? this.readouts.coords(x, y, z) : "";
-            String compass = panel && this.settings.showCompass ? this.readouts.compass(yaw) : "";
-            String clock = panel && this.settings.showClock ? clockText(world, this.settings.clock24Hour, this.readouts) : "";
-            String biome = panel && this.settings.showBiome ? this.readouts.region(this.playerRef) : "";
-            // Real-world time: reformatted only when the minute (or region/format) changes.
-            String localTime = panel && this.settings.showLocalTime
-                    ? this.readouts.localTime(now, this.settings.localTimeZone, this.settings.localClock24Hour) : "";
-            this.hud.setStatus(coords, compass, clock, biome, localTime);
+            this.updateReadouts(world, x, y, z, yaw, now);
             this.hud.flushPendingVisuals(this.settings.updateSpeed);
             this.pushPreview(world, now); // Live settings preview, when a settings page is open.
             // Player-up: keep the fast cadence while a rotation or a sharpen is still due.
@@ -1331,6 +1039,374 @@ public final class DynamicMinimapSession {
             // A failed tick only skips this update; the next tick starts afresh.
             DapperMapUtil.logFailure("minimap tick", failure);
         }
+    }
+
+    /**
+     * Compares this tick's world and position with the last one's. A new world, a teleport or a client
+     * reset (PlayerReady) starts the map afresh at the new spot.
+     */
+    private void noticeMove(World world, double x, double z) {
+        // PlayerReady on a live session (world join / resetPlayer): rebuild the client HUD in place.
+        boolean resync = this.clientResyncPending;
+        this.clientResyncPending = false;
+        boolean worldSwitch = lastObservedWorld != null && lastObservedWorld != world;
+        // The PlayerReady that belongs to a world join (it can arrive a tick before or after
+        // the tick that sees the new world) keeps the client's images. Any other PlayerReady
+        // is Universe.resetPlayer, which can wipe them: that one still resets everything.
+        boolean joinReady = resync && (worldSwitch || world == this.awaitingReadyWorld);
+        if (resync) this.awaitingReadyWorld = null;
+        else if (worldSwitch) this.awaitingReadyWorld = world;
+        boolean clientWiped = resync && !joinReady;
+        boolean worldChanged = worldSwitch || resync;
+        boolean teleported = lastObservedWorld != null
+                && (worldChanged
+                || (x - lastObservedX) * (x - lastObservedX) + (z - lastObservedZ) * (z - lastObservedZ)
+                > TELEPORT_DISTANCE_SQUARED);
+        lastObservedWorld = world;
+        lastObservedX = x;
+        lastObservedZ = z;
+        if (teleported) {
+            // Any teleport: the map recentres on the new spot (fresh terrain, edge positions
+            // and marker scan). Renders still in flight for the old spot are discarded.
+            this.edgeTracker.clear();
+            this.forceTerrainRender();
+            this.deliveredSequence = this.renderSequence.incrementAndGet();
+            if (worldChanged) {
+                this.leaveOldWorld(clientWiped);
+            }
+            this.lastMarkerMs = 0L;
+            this.lastWorldMapScanMs = 0L;
+            this.stableWorldMapScans = 0; // Teleports (incl. respawn) bring new markers: scan fast again.
+        }
+    }
+
+    /**
+     * Drops everything that belongs to the world the player left. {@code clientWiped}: the client also
+     * lost its images, so they are all sent again.
+     */
+    private void leaveOldWorld(boolean clientWiped) {
+        // The HUD is rebuilt for the new world (or after a resync). A same-world
+        // teleport keeps the client's images (verified in 0.6.8 and 0.7.0), and a
+        // world change is treated the same way: images already sent (masks, frames,
+        // locator, marker and creature icons) are not sent again, saving ~100-250 KB
+        // and a common-asset rebuild per world change. Only Universe.resetPlayer
+        // (a PlayerReady without a world join) forgets them and re-sends everything.
+        if (clientWiped) {
+            this.invalidateMarkerAssets();
+            DynamicAssetPublisher.clear(this.uuid);
+            this.resetSelfArrows();
+        }
+        this.dropShownTerrain();
+        if (this.hud != null) this.hud.invalidateVisualAssets();
+        this.lastSelfBucket = -1;
+        if (this.hud != null) this.hud.invalidateMarkerSlots();
+        // Creature references from the old world would keep its entity store alive.
+        this.threatCache.clear();
+        this.pendingMemories.clear();
+        this.creatureIconKeys.clear();
+        this.playerIconKeys.clear();
+        // The Cave Map image cache is shared by every player: leave it (it is bounded,
+        // reused by other players, and a removed world's images are dropped) instead.
+        this.worldPending.clear();
+        if (this.hud != null) this.hud.detach();
+        this.hud = null;
+        this.lastCaveView = null;
+        this.caveRedrawPending = false; // The new world's first render is forced anyway.
+        this.caveTracker.reset(); // Cave Map starts on the surface in the new world.
+        this.trackedCaveView = null;
+        this.lastCaveCheckMs = 0L; // Check for a cave straight away in the new world.
+        this.cachedMarkers = new ArrayList<>();
+        this.cachedWorldMapMarkers = List.of();
+        this.emptyWorldMapScans = 0;
+        this.worldMapPass = null; // Its markers belong to the old world.
+        this.alertStarts.clear(); // A world change shows alerts again, as Hytale's compass does.
+    }
+
+    /** The direction the player is looking, in radians; NaN when it can't be read. */
+    private static double headYaw(Store<EntityStore> store, Ref<EntityStore> ref, TransformComponent transform) {
+        // Use the head (camera) yaw, as Hytale's compass and world map do. The body yaw
+        // only follows once the view turns ~45° past it, which made the locator start
+        // late and point up to 45° away from the real view direction.
+        HeadRotation head = store.getComponent(ref, HeadRotation.getComponentType());
+        Rotation3f rotation = head != null ? head.getRotation() : transform.getRotation();
+        return rotation == null ? Double.NaN : (double)rotation.yaw();
+    }
+
+    /**
+     * Applies changed settings that alter the HUD's language, resolution, size or layout. Unchanged
+     * settings cost one comparison each.
+     */
+    private void applyHudSettings() {
+        // Hytale sends no event when a player changes the game language; it only updates
+        // PlayerRef's language. One string comparison per tick (usually the same object) spots
+        // it, and the HUD's headings, letters and readouts are switched in place.
+        String language = this.playerRef.getLanguage();
+        if (!Objects.equals(language, this.hudLanguage)) this.applyLanguage(language);
+
+        if (this.settings.textureResolution != this.builtTextureResolution) {
+            this.builtTextureResolution = this.settings.textureResolution;
+            this.hud.setTextureResolution(this.settings.textureResolution);
+
+            // Resolution changes only the raster assets. Keep the mounted
+            // HUD tree and invalidate the terrain image for a clean rerender.
+            // Force a genuinely fresh, player-centred terrain render. Keeping the
+            // previous buffer centre can leave needsTerrain false until the next
+            // signature/recenter event, making the resolution control appear inert.
+            this.forceTerrainRender();
+            this.dropShownTerrain();
+        }
+
+        if (this.terrainRedrawRequested) {
+            // Server-wide image option changed: a fresh render picks it up (the HUD stays as is).
+            this.terrainRedrawRequested = false;
+            this.forceTerrainRender();
+        }
+
+        if (this.settings.sizePixels != this.builtSize) {
+            this.builtSize = this.settings.sizePixels;
+            this.hud.setMapSize(this.settings.sizePixels);
+
+            // Logical size changes pixels-per-block and buffer dimensions.
+            // Invalidate the old terrain buffer and let the normal render
+            // path create a fresh one without recreating the Custom HUD.
+            this.forceTerrainRender();
+            this.dropShownTerrain();
+            this.lastMarkerMs = 0L;
+        }
+
+        // Layout settings: each HUD setter returns at once when its value is unchanged, and
+        // queues one layout rebuild (applyPendingLayout below) when it did change.
+        DynamicMinimapSetting settings = this.settings;
+        this.hud.setInterfaceScale(settings.interfaceScalePercent);
+        this.hud.setInfoPanelEnabled(settings.infoPanelEnabled);
+        this.hud.setLayoutPosition(settings.hudPositionX, settings.hudPositionY, settings.infoPanelPosition);
+        this.hud.setInfoTextAlignment(settings.infoPanelTextAlignment);
+        this.hud.setInfoVisibility(settings.showCoordinates, settings.showCompass, settings.showClock, settings.showBiome, settings.showLocalTime);
+        this.hud.setPanelFontSizes(settings.fontTitle, settings.fontHeadings, settings.fontValues);
+        this.hud.setArrowSize(settings.markerArrow);
+    }
+
+    /**
+     * The cave view to draw now, or null for the surface map. Checks whether the player is underground,
+     * and asks for a redraw when the view changed.
+     */
+    private DynamicCaveRenderer.View updateCaveView(World world, double x, double y, double z, long now) {
+        // Cave Map (DapperMap's own cave view while underground), checked at most every
+        // CAVE_CHECK_MS rather than on every tick (up to 40 times a second).
+        // The underground state is tracked even while Cave Map is off (one heightmap read in the
+        // open, up to 25 under cover, no block reads), so turning it on starts from where the
+        // player really is instead of from the surface.
+        if (now - this.lastCaveCheckMs >= CAVE_CHECK_MS) {
+            this.lastCaveCheckMs = now;
+            // BetterMap's cave colours when its integration is on (null if they can't be read).
+            boolean useBetterMapPalette = this.settings.betterMapEnabled && BetterMapIntegration.cavePalette() != null;
+            this.trackedCaveView = this.caveTracker.update(world, x, y, z, this.settings, useBetterMapPalette);
+        } else if (this.settings.caveMap && this.trackedCaveView != null) {
+            // Between checks: a zoom, shape, rotation or resolution change applies at once, so
+            // the first redraw already covers the right area (settings only, no world reads).
+            this.trackedCaveView = this.caveTracker.refresh(this.settings);
+        }
+        DynamicCaveRenderer.View caveView = this.settings.caveMap ? this.trackedCaveView : null;
+        boolean caveChanged = !Objects.equals(caveView, this.lastCaveView);
+        if (caveChanged) {
+            // Surface map <-> Cave Map (not just a new reference height or zoom inside a cave).
+            boolean sourceSwitched = (caveView == null) != (this.lastCaveView == null);
+            this.lastCaveView = caveView;
+            this.lastSignatureMs = 0L;
+            this.bufferComplete = false;
+            this.caveRedrawPending = true; // Redraw until a frame for this view is shown.
+            if (sourceSwitched) {
+                this.lastTerrainMs = 0L; // Switch now, without waiting for the render gap.
+                // The new image can match one shown minutes ago (Cave Map at the same spot):
+                // send it again under a fresh slot rather than point the HUD at an old one.
+                this.terrainPublications.forgetSent();
+                // Player-up: stop turning the old map's image (in-flight turns are dropped too).
+                this.rotationSource = null;
+                this.rotationSequence.incrementAndGet();
+            }
+        }
+        return caveView;
+    }
+
+    /**
+     * Applies changed compass markings, colours and marker styles, then rebuilds the layout once if any
+     * setting this tick needs it.
+     */
+    private void applyLookSettings() {
+        if (this.settings.compassMarkings() != this.builtCompassMarkings) {
+            // Letters, edge dashes or cardinal dashes switched: redraw the ring once.
+            this.builtCompassMarkings = this.settings.compassMarkings();
+            // Edge markers keep clear of the letters only where they are: re-place them now.
+            this.edgeTracker.clear();
+            this.lastMarkerMs = 0L;
+            this.hud.setCompassMarkings(this.settings.showCompassLetters,
+                    this.settings.showCompassDashes, this.settings.showCardinalDashes, this.settings.fontCompass);
+        }
+        if (!this.settings.colours.equals(this.renderedColours)) {
+            this.renderedColours = this.settings.colours;
+            this.resetSelfArrows();
+            this.invalidateMarkerAssets();
+            this.lastSelfBucket = -1;
+            this.lastMarkerMs = 0L;
+            this.updateRotatingFrame(Math.max(0, this.lastMapRotationBucket));
+            this.hud.setColours(this.renderedColours);
+        }
+        // One overlay publish and one layout rebuild for all of this tick's setting changes.
+        this.hud.applyPendingLayout();
+
+        // Switching creature/player dots or icons, the hostile-only filter or player helmets
+        // rescans markers straight away.
+        if (this.settings.creatureIcons != this.builtCreatureIcons
+                || this.settings.hostileCreaturesOnly != this.builtHostileOnly
+                || this.settings.memoryHints != this.builtMemoryHints
+                || this.settings.critterFilter != this.builtCritterFilter
+                || this.settings.playerIcons != this.builtPlayerIcons
+                || this.settings.playerIconHelmets != this.builtPlayerHelmets
+                || this.settings.dynamicCreatureSize != this.builtDynamicCreatureSize) {
+            this.builtCreatureIcons = this.settings.creatureIcons;
+            this.builtHostileOnly = this.settings.hostileCreaturesOnly;
+            this.builtMemoryHints = this.settings.memoryHints;
+            this.builtCritterFilter = this.settings.critterFilter;
+            this.builtPlayerIcons = this.settings.playerIcons;
+            this.builtPlayerHelmets = this.settings.playerIconHelmets;
+            this.builtDynamicCreatureSize = this.settings.dynamicCreatureSize;
+            this.lastMarkerMs = 0L;
+        }
+    }
+
+    /**
+     * True while another page covers the HUD, when the rest of the update is skipped. Refreshes
+     * everything once the page closes.
+     */
+    private boolean pausedForOpenPage(Player player) {
+        // The client hides every custom HUD while a page is open (DapperMap's settings,
+        // other mods' pages and Hytale's own were all checked). Pause the map's work then:
+        // no creature scan, marker projection, terrain or rotation render, pan or readouts.
+        // Settings changes above still apply, so closing a page shows them straight away.
+        // A DapperMap settings page previewing live keeps the map running (with its draft).
+        if (player != null && player.getPageManager().getCustomPage() != null && this.previewListener == null) {
+            this.pausedForPage = true;
+            this.rotationCatchUp = false;
+            this.hud.flushPendingVisuals(this.settings.updateSpeed);
+            return true;
+        }
+        if (this.pausedForPage) {
+            // Page closed: refresh markers, terrain check and heading at once.
+            this.pausedForPage = false;
+            this.lastMarkerMs = 0L;
+            this.lastSignatureMs = 0L;
+            this.lastRotationRequestMs = 0L;
+        }
+        return false;
+    }
+
+    /** Starts the terrain afresh after a switch between north-up and player-up. */
+    private void applyRotationMode() {
+        if (this.settings.rotationMode != this.builtRotationMode) {
+            this.builtRotationMode = this.settings.rotationMode;
+            // Changing mode also changes raster quality. Force new terrain;
+            // the previous decoded source must not survive the transition.
+            this.rotationSource = null;
+            this.forceTerrainRender();
+            this.lastMapRotationBucket = -1;
+            this.lastSelfBucket = -1;
+            this.lastMarkerMs = 0L;
+            this.cachedMarkers = new ArrayList<>();
+        }
+    }
+
+    /**
+     * Turns the shown terrain to the player's heading (player-up maps): reduced frames while turning,
+     * then one sharp frame when the turn ends.
+     */
+    private void turnMap(World world, double yaw, int mapRotationBucket, long now) {
+        if (mapRotationBucket != this.lastMapRotationBucket
+                && now - this.lastRotationRequestMs >= this.settings.rotationIntervalMs()) {
+            // Pace from the previous request so render time is not added on top of the
+            // interval; only one rotation render is ever in flight (coalesced). While turning
+            // a reduced frame is sent (about 40% of the bytes); a sharp one follows once the
+            // heading has been steady for ROTATION_SETTLE_MS.
+            if (this.scheduleRotationOnly(world, yaw, mapRotationBucket, true)) {
+                this.lastRotationRequestMs = now;
+            }
+
+            // The cached markers are projected again when the rotated terrain arrives.
+        } else if (this.displayedRotationReduced && mapRotationBucket == this.lastMapRotationBucket
+                && now - this.lastRotationRequestMs >= ROTATION_SETTLE_MS) {
+            // The turn has ended on a reduced frame: replace it with a sharp one.
+            if (this.scheduleRotationOnly(world, yaw, mapRotationBucket, false)) {
+                this.lastRotationRequestMs = now;
+            }
+        }
+    }
+
+    /**
+     * Redraws the terrain when it is needed and due: no map yet, the player is near its edge, the land
+     * changed, or the cave view changed. Otherwise slides the current image so the player stays centred.
+     */
+    private void updateTerrain(World world, double x, double z, double yaw, DynamicCaveRenderer.View caveView,
+                               double pixelsPerBlock, int bufferPixels, long now) {
+        int mapCenter = this.settings.sizePixels / 2;
+        double panMargin = (double)DynamicMinimapRenderer.panMarginPixels(this.settings);
+        boolean signatureChanged = this.signatureChangedPending;
+        // No probe while a redraw is already due or rendering: it could not add anything, and a
+        // result arriving during a terrain render is discarded anyway.
+        if (!Double.isNaN(this.bufferCenterX) && !signatureChanged && !this.renderBusy("terrain")
+                && now - this.lastSignatureMs > this.settings.signatureIntervalMs()) {
+            this.lastSignatureMs = now;
+            this.scheduleSignatureCheck(world, this.bufferCenterX, this.bufferCenterZ, caveView);
+        }
+
+        boolean noBuffer = Double.isNaN(this.bufferCenterX);
+        double recenterFraction = this.settings.isPlayerUp() ? 0.35D : 0.8D;
+        // Cave Map draws only the area the HUD shows plus a margin: recenter before the
+        // player gets three quarters of the way across that margin.
+        double caveRecenter = caveView != null ? caveView.marginBlocks() * 0.75D : Double.MAX_VALUE;
+        boolean needsRecenter = !noBuffer
+                && (Math.abs(x - this.bufferCenterX) * pixelsPerBlock
+                > panMargin * recenterFraction
+                || Math.abs(z - this.bufferCenterZ) * pixelsPerBlock
+                > panMargin * recenterFraction
+                || Math.abs(x - this.bufferCenterX) > caveRecenter
+                || Math.abs(z - this.bufferCenterZ) > caveRecenter);
+        boolean warmupRetry = !this.bufferComplete && now < this.warmupUntilMs && !noBuffer && now - this.lastTerrainMs >= 1000L;
+        boolean needsTerrain = noBuffer || needsRecenter || signatureChanged || warmupRetry || this.caveRedrawPending;
+        // A redraw due only to changed terrain waits the longer refresh gap: Hytale 0.8 rebuilds
+        // changed chunk images every second (building, farms, flowing water), and each redraw
+        // resends the whole terrain image. The change stays pending until then.
+        boolean refreshOnly = signatureChanged && !(noBuffer || needsRecenter || warmupRetry || this.caveRedrawPending);
+        long terrainGap = refreshOnly ? this.settings.terrainRefreshIntervalMs() : this.settings.terrainIntervalMs();
+        if (needsTerrain && now - this.lastTerrainMs >= terrainGap) {
+            if (noBuffer || needsRecenter) {
+                this.warmupUntilMs = now + 15000L;
+                this.bufferComplete = false;
+            }
+
+            if (this.scheduleTerrainRender(world, x, z, yaw, caveView)) {
+                this.lastTerrainMs = now;
+                this.signatureChangedPending = false;
+            } else if (!this.renderBusy("terrain")) {
+                // Render pool full: retry in about 250 ms rather than on every tick.
+                this.lastTerrainMs = now - this.settings.terrainIntervalMs() + 250L;
+            }
+        } else if (!noBuffer) {
+            int[] pan = panOffset(x, z, this.bufferCenterX, this.bufferCenterZ, pixelsPerBlock,
+                    bufferPixels, mapCenter, this.acceptedMapAngle(yaw));
+            this.hud.pan(pan[0], pan[1]);
+        }
+    }
+
+    /** Updates the Info Panel's values; hidden ones are sent as empty text. */
+    private void updateReadouts(World world, double x, double y, double z, double yaw, long now) {
+        boolean panel = this.settings.infoPanelShown();
+        String coords = panel && this.settings.showCoordinates ? this.readouts.coords(x, y, z) : "";
+        String compass = panel && this.settings.showCompass ? this.readouts.compass(yaw) : "";
+        String clock = panel && this.settings.showClock ? clockText(world, this.settings.clock24Hour, this.readouts) : "";
+        String biome = panel && this.settings.showBiome ? this.readouts.region(this.playerRef) : "";
+        // Real-world time: reformatted only when the minute (or region/format) changes.
+        String localTime = panel && this.settings.showLocalTime
+                ? this.readouts.localTime(now, this.settings.localTimeZone, this.settings.localClock24Hour) : "";
+        this.hud.setStatus(coords, compass, clock, biome, localTime);
     }
 
     /**
