@@ -444,6 +444,8 @@ public final class DynamicMinimapSession {
     private final EdgeTracker edgeTracker = new EdgeTracker();
     /** Creature threat colours for this player's view (see DynamicEntityScanner.ThreatCache). */
     private final DynamicEntityScanner.ThreatCache threatCache = new DynamicEntityScanner.ThreatCache();
+    /** Results of the slow entity scan used only while Hytale's spatial index is unavailable. */
+    private final DynamicEntityScanner.FallbackScans fallbackScans = new DynamicEntityScanner.FallbackScans();
     /** Which creatures still hold a memory for this player (Uncollected Memories). */
     private final DynamicEntityScanner.PendingMemories pendingMemories = new DynamicEntityScanner.PendingMemories();
     /** Creature icon keys for this player's view (Creature Markers: Icons). */
@@ -1108,6 +1110,7 @@ public final class DynamicMinimapSession {
         if (this.hud != null) this.hud.invalidateMarkerSlots();
         // Creature references from the old world would keep its entity store alive.
         this.threatCache.clear();
+        this.fallbackScans.clear();
         this.pendingMemories.clear();
         this.creatureIconKeys.clear();
         this.playerIconKeys.clear();
@@ -1388,7 +1391,10 @@ public final class DynamicMinimapSession {
                 this.bufferComplete = false;
             }
 
-            if (this.scheduleTerrainRender(world, x, z, yaw, caveView)) {
+            // A retry only waiting for missing surface images draws nothing unless one has arrived.
+            boolean onlyIfChanged = warmupRetry && caveView == null
+                    && !(noBuffer || needsRecenter || signatureChanged || this.caveRedrawPending);
+            if (this.scheduleTerrainRender(world, x, z, yaw, caveView, onlyIfChanged)) {
                 this.lastTerrainMs = now;
                 this.signatureChangedPending = false;
             } else if (!this.renderBusy("terrain")) {
@@ -1654,14 +1660,16 @@ public final class DynamicMinimapSession {
     /**
      * Draws new terrain on the render pool, then shows it from the world thread. The result is
      * thrown away if the player's settings, world or cave view changed meanwhile. False when a
-     * render is already under way or the pool is full.
+     * render is already under way or the pool is full. {@code onlyIfChanged} (warm-up retries): the
+     * drawing, encoding and sending are skipped while the images are the ones already shown.
      */
     private boolean scheduleTerrainRender(
             World world,
             double centerX,
             double centerZ,
             double yaw,
-            DynamicCaveRenderer.View caveView
+            DynamicCaveRenderer.View caveView,
+            boolean onlyIfChanged
     ) {
         if (this.renderBusy("terrain")) return false; // Would be dropped anyway: skip the copy.
         long sequence = this.renderSequence.incrementAndGet();
@@ -1671,9 +1679,28 @@ public final class DynamicMinimapSession {
                 ? DynamicMinimapRenderer.rotationBucketForYaw(yaw)
                 : 0;
         double mapAngle = DynamicMinimapRenderer.bucketAngle(rotationBucket);
+        // The terrain on screen, for onlyIfChanged. Read here (world thread); the array is never mutated.
+        long[] shown = this.shownChunkHashes;
+        double shownCenterX = this.bufferCenterX, shownCenterZ = this.bufferCenterZ;
+        long shownGeneration = this.terrainGeneration;
 
         return submitRender("terrain", () -> {
             if (!this.canRenderHud(renderHud)) return;
+            // Only loaded chunks may request images (no forced chunk loads).
+            var chunkLoaded = DynamicMinimapRenderer.loadedChunkFilter(world);
+            if (onlyIfChanged) {
+                var found = DynamicMinimapRenderer.checkWarmUp(world.getWorldMapManager(), shownCenterX, shownCenterZ,
+                        renderSettings, chunkLoaded, shown);
+                if (found != DynamicMinimapRenderer.WarmUp.REDRAW) {
+                    DapperMapServerLoad.recordTerrainSkipped();
+                    // Nothing left to wait for: end the retries. The change probe carries on as usual.
+                    if (found == DynamicMinimapRenderer.WarmUp.COMPLETE) executeWorld(world, "warm-up result", () -> {
+                        if (this.canRenderHud(renderHud) && shownGeneration == this.terrainGeneration
+                                && this.shownChunkHashes == shown && this.lastCaveView == null) this.bufferComplete = true;
+                    });
+                    return;
+                }
+            }
 
             boolean playerUp = renderSettings.isPlayerUp();
             // Player-up maps rotate the stitched image directly, so no north-up PNG is encoded
@@ -1686,8 +1713,7 @@ public final class DynamicMinimapSession {
                             renderSettings,
                             caveView,
                             !playerUp,
-                            // Only loaded chunks may request images (no forced chunk loads).
-                            DynamicMinimapRenderer.loadedChunkFilter(world)
+                            chunkLoaded
                     );
 
             if (terrain.present() == 0) {
@@ -1936,7 +1962,8 @@ public final class DynamicMinimapSession {
                     this.threatCache,
                     this.creatureIconKeys,
                     this.playerIconKeys,
-                    this.settings.memoryHints ? this.pendingMemories : null
+                    this.settings.memoryHints ? this.pendingMemories : null,
+                    this.fallbackScans
             );
         } catch (Throwable failure) {
             DapperMapUtil.logFailure("creature scan", failure);

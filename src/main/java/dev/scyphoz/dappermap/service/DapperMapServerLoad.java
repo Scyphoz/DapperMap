@@ -33,7 +33,9 @@ public final class DapperMapServerLoad {
     private enum Counter {
         REJECTIONS, BYTES_SENT, ASSETS_SENT,
         // Terrain image encodes (north-up renders and player-up frames), how many fit a palette, and their bytes.
-        TERRAIN_ENCODED, TERRAIN_PALETTE, TERRAIN_REDUCED, TERRAIN_BYTES;
+        TERRAIN_ENCODED, TERRAIN_PALETTE, TERRAIN_REDUCED, TERRAIN_BYTES,
+        // Warm-up redraws skipped because no chunk image had changed.
+        TERRAIN_SKIPPED;
         final LongAdder adder = new LongAdder();
     }
     private static final Counter[] COUNTERS = Counter.values();
@@ -119,6 +121,11 @@ public final class DapperMapServerLoad {
         Counter.TERRAIN_BYTES.adder.add(bytes);
         if (kind == 0) Counter.TERRAIN_PALETTE.adder.increment();
         else if (kind == 1) Counter.TERRAIN_REDUCED.adder.increment();
+    }
+
+    /** One terrain redraw skipped: it would have drawn the image already shown. */
+    public static void recordTerrainSkipped() {
+        Counter.TERRAIN_SKIPPED.adder.increment();
     }
 
     /** Extra update-speed steps applied to live minimaps (0 or 1). */
@@ -213,7 +220,7 @@ public final class DapperMapServerLoad {
     /** Lines for {@code /dappermap admin stats}. Work is done only when the command runs. */
     public static List<String> report(DapperMapSessionManager manager, DapperMapConfig config) {
         Totals renders, updates, deliveries, scans;
-        long rejected, bytes, assets, terrain, terrainPalette, terrainReduced, terrainBytes;
+        long rejected, bytes, assets, terrain, terrainPalette, terrainReduced, terrainBytes, terrainSkipped;
         synchronized (DapperMapServerLoad.class) {
             renders = Timing.RENDER.totals();
             updates = Timing.UPDATE.totals();
@@ -226,6 +233,7 @@ public final class DapperMapServerLoad {
             terrainPalette = total(Counter.TERRAIN_PALETTE);
             terrainReduced = total(Counter.TERRAIN_REDUCED);
             terrainBytes = total(Counter.TERRAIN_BYTES);
+            terrainSkipped = total(Counter.TERRAIN_SKIPPED);
         }
         long seconds = Math.max(1, Math.min(WINDOW, (System.currentTimeMillis() - startedMs) / 1000L));
         int[] pool = DynamicMinimapSession.renderPoolStatus();
@@ -243,9 +251,9 @@ public final class DapperMapServerLoad {
         lines.add(String.format(Locale.ROOT, "Images sent: %d (%.1f KB/min across all players, PNG level %d)",
                 assets, bytes / 1024.0 * 60.0 / seconds, DapperMapUtil.pngCompression()));
         // Encoded (not sent): images the client already has are not sent again.
-        lines.add(String.format(Locale.ROOT, "Terrain images: %d encoded (%d exact palette, %d colour-reduced, %d full colour), avg %.1f KB",
+        lines.add(String.format(Locale.ROOT, "Terrain images: %d encoded (%d exact palette, %d colour-reduced, %d full colour), avg %.1f KB; %d unchanged redraws skipped",
                 terrain, terrainPalette, terrainReduced, terrain - terrainPalette - terrainReduced,
-                terrain == 0 ? 0.0 : terrainBytes / 1024.0 / terrain));
+                terrain == 0 ? 0.0 : terrainBytes / 1024.0 / terrain, terrainSkipped));
         lines.add("Live minimaps: " + (speeds[0] + speeds[1] + speeds[2] + speeds[3])
                 + " (very-fast " + speeds[0] + ", fast " + speeds[1] + ", normal " + speeds[2] + ", slow " + speeds[3] + ")");
         if (config != null) {
