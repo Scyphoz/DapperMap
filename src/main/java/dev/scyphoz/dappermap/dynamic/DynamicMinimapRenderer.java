@@ -947,7 +947,7 @@ public final class DynamicMinimapRenderer {
     public static SettingsPreview renderSettingsPreview(DynamicMinimapSetting settings, LiveSnapshot snapshot) {
         List<PreviewText> texts = new ArrayList<>(16);
         BufferedImage stage = settingsPreviewImage(settings, snapshot, texts);
-        byte[] png = stage == null ? null : toPng(stage);
+        byte[] png = stage == null ? null : previewPng(stage, settings.colours);
         return png == null ? null : new SettingsPreview(png, List.copyOf(texts));
     }
 
@@ -1384,7 +1384,7 @@ public final class DynamicMinimapRenderer {
             g.drawLine(12, height / 2, width - 12, height / 2);
             g.drawImage(hud, x, y, widgetWidth, widgetHeight, null);
             g.dispose();
-            byte[] png = toPng(screen);
+            byte[] png = previewPng(screen, settings.colours);
             if (png == null) return null;
             // The HUD's labels, scaled and placed exactly like its image on the small screen.
             double scaleX = (double)widgetWidth / hud.getWidth(), scaleY = (double)widgetHeight / hud.getHeight();
@@ -2292,12 +2292,7 @@ public final class DynamicMinimapRenderer {
             int[] palette = new int[boxes + translucentCount];
             System.arraycopy(this.boxColours, 0, palette, 0, boxes);
             System.arraycopy(translucent, 0, palette, boxes, translucentCount);
-            var model = new IndexColorModel(8, palette.length, palette, 0, true, -1,
-                    DataBuffer.TYPE_BYTE);
-            // Wrap the index array directly (same layout as TYPE_BYTE_INDEXED, no copy).
-            var raster = Raster.createInterleavedRaster(
-                    new DataBufferByte(pixels, pixels.length), width, height, width, 1, new int[]{0}, null);
-            return new BufferedImage(model, raster, false, null);
+            return indexedImage(pixels, palette, width, height);
         }
     }
 
@@ -2540,6 +2535,176 @@ public final class DynamicMinimapRenderer {
     private static byte[] toPng(BufferedImage image) {
         // Most map PNGs are much smaller than the raster: don't allocate width*height bytes up front.
         return DapperMapUtil.encodePng(paletteImage(image), Math.min(32768, image.getWidth() * image.getHeight()));
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Settings preview images, reduced to 256 colours
+    // ---------------------------------------------------------------------------------
+
+    /** Preview colours covering at least this many pixels (panel glass, badges) are kept exactly... */
+    private static final int PREVIEW_FLAT_PIXELS = 40;
+    /** ...up to this many, so most of the palette is left for terrain, icons and soft edges. */
+    private static final int PREVIEW_FLAT_LIMIT = 48;
+
+    /**
+     * PNG of a settings preview, in at most 256 colours. The scaled-down map and its soft edges hold
+     * several thousand, which made each preview about four times the size, and the page sends a new
+     * one for every change. Render pool only.
+     */
+    private static byte[] previewPng(BufferedImage stage, DynamicMinimapColours chosen) {
+        int[] argb = argbPixels(stage);
+        BufferedImage indexed = paletteImage(stage, argb);
+        if (indexed == stage) indexed = reducePreview(argb, stage.getWidth(), stage.getHeight(), chosen); // More than 256.
+        return DapperMapUtil.encodePng(indexed, 32768);
+    }
+
+    /**
+     * Reduces a preview to 256 colours. Kept exactly: the player's own colours (so the Colours tab
+     * shows what they picked), full transparency and large flat areas. The rest share the remaining
+     * entries by median cut. Unlike {@link #buildReduction} (opaque terrain) this includes alpha,
+     * for the panel's glass and the soft edges: colours are compared premultiplied, so a
+     * nearly clear pixel's hidden colour counts for little.
+     */
+    static BufferedImage reducePreview(int[] argb, int width, int height, DynamicMinimapColours chosen) {
+        // Distinct colours and their pixel counts, in an open-addressed table.
+        int mask = Integer.highestOneBit(Math.max(256, argb.length)) * 4 - 1;
+        int[] table = new int[mask + 1]; // Colour number + 1; 0 = empty.
+        int[] colours = new int[4096], counts = new int[4096], pixelColour = new int[argb.length];
+        int distinct = 0;
+        for (int i = 0; i < argb.length; i++) {
+            int colour = argb[i];
+            if (i > 0 && colour == argb[i - 1]) { // Runs of one colour are looked up once.
+                counts[pixelColour[i] = pixelColour[i - 1]]++;
+                continue;
+            }
+            int slot = (colour * 0x9E3779B9 >>> 7) & mask;
+            while (table[slot] != 0 && colours[table[slot] - 1] != colour) slot = (slot + 1) & mask;
+            if (table[slot] == 0) {
+                if (distinct == colours.length) {
+                    colours = Arrays.copyOf(colours, distinct * 2);
+                    counts = Arrays.copyOf(counts, distinct * 2);
+                }
+                colours[distinct] = colour;
+                table[slot] = ++distinct;
+            }
+            counts[pixelColour[i] = table[slot] - 1]++;
+        }
+
+        // Exact entries: the player's colours in the image, then transparency and the largest flat areas.
+        int[] palette = new int[256];
+        int used = 0;
+        byte[] entry = new byte[distinct]; // Palette entry of each distinct colour.
+        boolean[] exact = new boolean[distinct];
+        DynamicMinimapColours.Key[] keys = DynamicMinimapColours.Key.values();
+        int[] own = new int[keys.length];
+        for (int i = 0; i < own.length; i++) own[i] = 0xFF000000 | chosen.rgb(keys[i]);
+        List<Integer> flat = new ArrayList<>();
+        for (int i = 0; i < distinct; i++) {
+            if (indexOf(own, own.length, colours[i]) >= 0) {
+                exact[i] = true;
+                entry[i] = (byte)used;
+                palette[used++] = colours[i];
+            } else if (colours[i] == 0 || counts[i] >= PREVIEW_FLAT_PIXELS) flat.add(i);
+        }
+        int[] sizes = counts, values = colours; // Final copies for the comparator.
+        flat.sort(Comparator.comparingInt((Integer i) -> values[i] == 0 ? Integer.MIN_VALUE : -sizes[i]));
+        for (int i : flat.subList(0, Math.min(PREVIEW_FLAT_LIMIT, flat.size()))) {
+            exact[i] = true;
+            entry[i] = (byte)used;
+            palette[used++] = colours[i];
+        }
+
+        // The other colours as weighted, premultiplied {red, green, blue, alpha}.
+        int[] order = new int[distinct];
+        int rest = 0;
+        float[][] axes = new float[4][distinct];
+        for (int i = 0; i < distinct; i++) {
+            if (exact[i]) continue;
+            order[rest++] = i;
+            int colour = colours[i];
+            float alpha = (colour >>> 24) / 255.0F;
+            axes[0][i] = PREVIEW_WEIGHTS[0] * alpha * ((colour >>> 16) & 0xFF);
+            axes[1][i] = PREVIEW_WEIGHTS[1] * alpha * ((colour >>> 8) & 0xFF);
+            axes[2][i] = PREVIEW_WEIGHTS[2] * alpha * (colour & 0xFF);
+            axes[3][i] = PREVIEW_WEIGHTS[3] * (colour >>> 24);
+        }
+
+        // Median cut: always split the box with the most colour error, at its mean on its widest axis.
+        int budget = 256 - used, boxes = 0;
+        int[] boxStart = new int[budget], boxEnd = new int[budget], boxAxis = new int[budget];
+        double[] boxError = new double[budget];
+        double[][] boxMean = new double[budget][4];
+        if (rest > 0) {
+            boxEnd[0] = rest;
+            boxAxis[0] = measureBox(order, 0, rest, counts, axes, boxMean[0], boxError, 0);
+            boxes = 1;
+        }
+        while (boxes > 0 && boxes < budget) {
+            int pick = 0;
+            for (int box = 1; box < boxes; box++) if (boxError[box] > boxError[pick]) pick = box;
+            if (boxError[pick] <= 0) break; // Every box holds a single colour.
+            float[] axis = axes[boxAxis[pick]];
+            double middle = boxMean[pick][boxAxis[pick]];
+            int low = boxStart[pick], high = boxEnd[pick] - 1;
+            while (low <= high) { // Colours up to the mean go to the front.
+                if (axis[order[low]] <= middle) low++;
+                else { int swap = order[low]; order[low] = order[high]; order[high--] = swap; }
+            }
+            if (low == boxStart[pick] || low == boxEnd[pick]) { boxError[pick] = 0; continue; } // Too close to split.
+            boxStart[boxes] = low;
+            boxEnd[boxes] = boxEnd[pick];
+            boxEnd[pick] = low;
+            boxAxis[pick] = measureBox(order, boxStart[pick], low, counts, axes, boxMean[pick], boxError, pick);
+            boxAxis[boxes] = measureBox(order, low, boxEnd[boxes], counts, axes, boxMean[boxes], boxError, boxes);
+            boxes++;
+        }
+        for (int box = 0; box < boxes; box++) {
+            double alpha = boxMean[box][3] / PREVIEW_WEIGHTS[3];
+            int colour = channel(alpha) << 24; // Back from premultiplied to plain channels.
+            for (int c = 0; c < 3 && alpha > 0; c++)
+                colour |= channel(boxMean[box][c] / PREVIEW_WEIGHTS[c] * 255.0D / alpha) << (16 - 8 * c);
+            for (int i = boxStart[box]; i < boxEnd[box]; i++) entry[order[i]] = (byte)used;
+            palette[used++] = colour;
+        }
+
+        byte[] pixels = new byte[argb.length];
+        for (int i = 0; i < pixels.length; i++) pixels[i] = entry[pixelColour[i]];
+        return indexedImage(pixels, Arrays.copyOf(palette, used), width, height);
+    }
+
+    /** Square roots of the channel weights above, so plain squared distance is weighted; alpha counts as green. */
+    private static final float[] PREVIEW_WEIGHTS = {(float)Math.sqrt(WEIGHT_R), (float)Math.sqrt(WEIGHT_G),
+            (float)Math.sqrt(WEIGHT_B), (float)Math.sqrt(WEIGHT_G)};
+
+    /** Fills in a box's pixel-weighted mean and colour error; returns the axis its colours spread along most. */
+    private static int measureBox(int[] order, int start, int end, int[] counts, float[][] axes,
+                                  double[] mean, double[] error, int box) {
+        int widest = 0;
+        double total = 0, most = -1;
+        for (int c = 0; c < 4; c++) {
+            float[] axis = axes[c];
+            double weight = 0, sum = 0, squares = 0;
+            for (int i = start; i < end; i++) {
+                double count = counts[order[i]], value = axis[order[i]];
+                weight += count;
+                sum += count * value;
+                squares += count * value * value;
+            }
+            mean[c] = sum / weight;
+            double spread = end - start == 1 ? 0 : Math.max(0, squares - sum * sum / weight);
+            total += spread;
+            if (spread > most) { most = spread; widest = c; }
+        }
+        error[box] = total;
+        return widest;
+    }
+
+    /** An 8-bit palette image around an index array (same layout as TYPE_BYTE_INDEXED, no copy). */
+    private static BufferedImage indexedImage(byte[] pixels, int[] palette, int width, int height) {
+        var model = new IndexColorModel(8, palette.length, palette, 0, true, -1, DataBuffer.TYPE_BYTE);
+        var raster = Raster.createInterleavedRaster(
+                new DataBufferByte(pixels, pixels.length), width, height, width, 1, new int[]{0}, null);
+        return new BufferedImage(model, raster, false, null);
     }
 
     /** Exact palette encoding; images with more than 256 ARGB values stay true-colour. */
