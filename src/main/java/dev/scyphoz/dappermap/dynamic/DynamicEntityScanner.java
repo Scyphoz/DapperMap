@@ -89,12 +89,13 @@ public final class DynamicEntityScanner {
      * @param icons   per-viewer creature icon keys, used when Creature Markers is set to Icons.
      * @param playerIcons per-viewer player head icon keys, used when Player Markers is set to Icons.
      * @param memories per-viewer uncollected-memory check, or null when Uncollected Memories is off.
+     * @param fallback per-viewer results of the slow scan used while Hytale's spatial index is unavailable.
      */
     public static List<DynamicMinimapMarker> scan(Store<EntityStore> store, Ref<EntityStore> playerRef, Vector3d playerPosition,
                                                   double radius, DynamicMinimapSetting settings, ThreatCache threats,
                                                   DynamicCreatureIcons.KeyCache icons,
                                                   DynamicCreatureIcons.PlayerKeyCache playerIcons,
-                                                  PendingMemories memories) {
+                                                  PendingMemories memories, FallbackScans fallback) {
         ArrayList<DynamicMinimapMarker> markers = new ArrayList<>();
         double radiusSq = radius * radius;
         double playerX = playerPosition.x();
@@ -112,7 +113,7 @@ public final class DynamicEntityScanner {
         boolean viewerHidesMarked = settings.showEntities && hidesMarkedEntities(store, playerRef);
         if (settings.showEntities) {
             // Exact radius and height checks on current positions; only the nearest few are kept.
-            for (Ref<EntityStore> npcRef : nearbyOrScan(store, playerPosition, radius, verticalRange, true)) {
+            for (Ref<EntityStore> npcRef : nearbyOrScan(store, playerPosition, radius, verticalRange, true, fallback)) {
                 try {
                     if (!npcRef.isValid()) continue;
                     TransformComponent transform = store.getComponent(npcRef, TransformComponent.getComponentType());
@@ -201,7 +202,7 @@ public final class DynamicEntityScanner {
         PlayerVisibility visibility = settings.showOtherPlayers ? PlayerVisibility.forViewer(store, playerRef) : null;
         if (visibility != null) {
             // Nearby player entities (spatial index, or a chunk scan as the fallback).
-            List<Ref<EntityStore>> others = nearbyOrScan(store, playerPosition, radius, 0, false);
+            List<Ref<EntityStore>> others = nearbyOrScan(store, playerPosition, radius, 0, false, fallback);
             addPlayers(markers, others, store, settings, visibility, playerIcons, playerX, playerZ, radiusSq);
         } else if (playerIcons != null) {
             playerIcons.clear(); // Players hidden: don't keep their entity references alive.
@@ -570,19 +571,30 @@ public final class DynamicEntityScanner {
 
     /**
      * NPC ({@code npc}) or player entities near {@code position}: from the spatial index when
-     * available, otherwise (startup or an older server) every such entity within the horizontal
-     * radius, found by a chunk scan. Callers apply the exact radius and height checks.
+     * available, otherwise (startup, or a server change) every such entity within the horizontal
+     * radius, found by a chunk scan at most every 2 s (see {@link FallbackScans}). Callers apply the
+     * exact radius and height checks to current positions, and skip entities that have gone.
      */
     private static List<Ref<EntityStore>> nearbyOrScan(Store<EntityStore> store, Vector3d position,
-                                                       double radius, double height, boolean npc) {
+                                                       double radius, double height, boolean npc,
+                                                       FallbackScans fallback) {
         List<Ref<EntityStore>> indexed = nearby(store, position, radius, height, npc);
-        if (indexed != null) return indexed;
+        if (indexed != null) {
+            fallback.keep(npc, null); // Index working: hold no old entity references.
+            return indexed;
+        }
+        double x = position.x(), z = position.z();
+        long now = System.currentTimeMillis();
+        FallbackScans.Scan last = fallback.last(npc);
+        if (last != null && last.covers(store, x, z, radius, now)) return last.found();
+        // Scanned a little wider than asked, so the result stays right while the player moves.
+        double scanRadius = radius + FallbackScans.SLACK, radiusSq = scanRadius * scanRadius;
         List<Ref<EntityStore>> found = new ArrayList<>();
-        double x = position.x(), z = position.z(), radiusSq = radius * radius;
-        // NPCComponent is the authoritative NPC component from 0.8.0-pre.6 on.
-        Query<EntityStore> type =
-                npc ? NPCComponent.getComponentType() : Player.getComponentType();
         try {
+            // NPCComponent is the authoritative NPC component from 0.8.0-pre.6 on. Looked up inside the
+            // try: it fails while Hytale's NPC plugin isn't there, which must not hide players too.
+            Query<EntityStore> type =
+                    npc ? NPCComponent.getComponentType() : Player.getComponentType();
             store.forEachChunk(type, (chunk, commandBuffer) -> {
                 for (int i = 0; i < chunk.size(); ++i) {
                     try {
@@ -597,9 +609,44 @@ public final class DynamicEntityScanner {
                 }
             });
         } catch (Exception ignored) {
-            // Store not readable this tick: no markers of this kind this scan.
+            // Store not readable: only the markers found so far, until the next chunk scan.
         }
+        fallback.keep(npc, new FallbackScans.Scan(store, x, z, radius, now, found));
         return found;
+    }
+
+    /**
+     * One viewer's last chunk scans, reused for {@link #MAX_AGE_MS}. A chunk scan reads every creature
+     * (or player) in the world, for each viewer, so without this a server whose spatial index stopped
+     * working would run it up to 20 times a second per player. Empty while the index works, which is
+     * always the case on a normal 0.8 server. World thread only.
+     */
+    static final class FallbackScans {
+        private static final long MAX_AGE_MS = 2000L;
+        /** Extra blocks scanned around the radius; moving further than this (a teleport) scans again at once. */
+        private static final double SLACK = 32.0D;
+
+        /** What a chunk scan centred on (x, z) found, and when. */
+        private record Scan(Store<EntityStore> store, double x, double z, double radius, long atMs,
+                            List<Ref<EntityStore>> found) {
+            /** True while this result still answers a query of the same world, near the same place. */
+            boolean covers(Store<EntityStore> store, double x, double z, double radius, long now) {
+                double dx = x - this.x, dz = z - this.z;
+                return this.store == store && now - this.atMs < MAX_AGE_MS && radius <= this.radius
+                        && dx * dx + dz * dz <= SLACK * SLACK;
+            }
+        }
+
+        private Scan creatures, players;
+
+        private Scan last(boolean npc) { return npc ? this.creatures : this.players; }
+
+        private void keep(boolean npc, Scan scan) {
+            if (npc) this.creatures = scan; else this.players = scan;
+        }
+
+        /** Drops both results and the entity references they hold (the viewer left the world). */
+        void clear() { this.creatures = this.players = null; }
     }
 
     /** Hytale rebuilds the spatial indices every world tick, so indexed positions are at most one tick old. */

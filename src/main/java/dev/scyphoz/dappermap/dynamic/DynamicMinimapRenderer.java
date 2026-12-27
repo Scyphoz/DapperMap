@@ -240,6 +240,49 @@ public final class DynamicMinimapRenderer {
         return new Terrain(encodePng ? terrainPng(terrain) : null, terrain, present, total, unloaded, chunkHashes);
     }
 
+    /** What {@link #checkWarmUp} found: something new to draw, images still being built, or nothing left to wait for. */
+    public enum WarmUp { REDRAW, WAITING, COMPLETE }
+
+    /**
+     * The cheap half of a warm-up retry on the surface map, for a map shown with some chunks missing:
+     * asks for the missing images of loaded chunks, as {@link #renderTerrain} does, but draws nothing.
+     * REDRAW as soon as one image is new or differs from the one {@code shown} (the shown buffer's hashes),
+     * or when that can't be told. (centerX, centerZ) is the shown buffer's centre. Render pool only.
+     */
+    public static WarmUp checkWarmUp(WorldMapManager worldMapManager, double centerX, double centerZ,
+                                     DynamicMinimapSetting settings, LongPredicate chunkLoaded, long[] shown) {
+        // Without the loaded-chunk filter, only renderTerrain's nearest-first request limit is safe.
+        if (worldMapManager == null || shown == null || chunkLoaded == null || chunkLoaded == ALWAYS_LOADED) return WarmUp.REDRAW;
+        ChunkRange range = ChunkRange.of(centerX, centerZ, settings);
+        if (shown.length != range.width() * range.height()) return WarmUp.REDRAW;
+        ConcurrentHashMap<Long, LastImage> lastImages = lastImagesFor(worldMapManager);
+        ConcurrentHashMap<Long, Long> noImage = noImageFor(worldMapManager);
+        long now = System.currentTimeMillis();
+        boolean waiting = false;
+        for (int chunkZ = range.minZ(); chunkZ <= range.maxZ(); ++chunkZ) {
+            for (int chunkX = range.minX(); chunkX <= range.maxX(); ++chunkX) {
+                long shownHash = shown[range.indexOf(chunkX, chunkZ)];
+                try {
+                    long index = ChunkUtil.indexChunk(chunkX, chunkZ);
+                    MapImage image = worldMapManager.getImageIfInMemory(index);
+                    if (image != null) {
+                        rememberImage(lastImages, index, image, now); // Stays ready to cover a rebuild.
+                        if (!noImage.isEmpty()) noImage.remove(index);
+                    } else {
+                        // Unloaded, or built to nothing moments ago: not waited for (see renderTerrain).
+                        if (!chunkLoaded.test(index) || noImageRecently(noImage, index, now)) continue;
+                        image = requestImage(worldMapManager, noImage, index, now);
+                    }
+                    if (image == null) waiting |= shownHash == 0L; // One already on the map isn't missing.
+                    else if (presentHash(image) != shownHash) return WarmUp.REDRAW;
+                } catch (Throwable ignored) {
+                    waiting |= shownHash == 0L; // Unreadable for now: try again on the next retry.
+                }
+            }
+        }
+        return waiting ? WarmUp.WAITING : WarmUp.COMPLETE;
+    }
+
     /**
      * Per-chunk hashes of the images currently in memory for a buffer, in renderTerrain's grid
      * order (0 = missing; null when there is no image source). Used by the periodic probe and

@@ -273,7 +273,7 @@ Administrators can cap the most demanding settings for every player from the adm
 - **Terrain Colour Reduction** reduces each terrain image to a set number of colours (32, 64, 96, 128, 192 or 256) to keep downloads small. Fewer colours mean less data sent to players, but map colours can shift slightly. **Off** (the default) sends exact colours, at the cost of noticeably larger terrain images; 256 colours is a good choice where download size matters. A change applies straight away to every live minimap.
 - **Cave Map Start Depth** sets how far below ground a player must be before the cave view starts (4 to 64 blocks, 10 by default). Raise it if basements in bases show as caves, lower it to show shallow caves. A change takes effect within about a second.
 
-`/dappermap admin stats` shows DapperMap's server load figures, and `/dappermap admin load-shedding on|off` steps live minimaps down one update speed while the server is busy.
+`/dappermap admin stats` shows DapperMap's server load figures for the last minute, including its share of the world thread's time and how long HUD updates and creature scans take, and `/dappermap admin load-shedding on|off` steps live minimaps down one update speed while the server is busy.
 
 ## Commands
 
