@@ -1572,15 +1572,16 @@ public final class DynamicMinimapSession {
         }
         this.lastHeadingChangeMs = System.currentTimeMillis();
         DynamicMinimapColours colours = this.settings.colours;
-        byte[][] arrows = DynamicMinimapRenderer.cachedSelfArrows(colours);
-        if (arrows == null) {
-            // First use of this colour: build the set off-thread; a later tick applies it.
-            // All 72 hashes are taken here too, so no locator delivery hashes on the world thread.
-            submitRender("self", () -> DynamicMinimapHud.rememberArrowHashes(DynamicMinimapRenderer.selfArrows(colours)));
-            return;
-        }
         String path = DynamicMinimapHud.selfArrowPath(this.slug, colours, bucket);
+        // The images are only needed for a heading this client doesn't hold yet.
         if (!this.selfArrowDelivered[bucket]) {
+            byte[][] arrows = DynamicMinimapRenderer.cachedSelfArrows(colours);
+            if (arrows == null) {
+                // First use of this colour: build the set off-thread; a later tick applies it.
+                // All 72 hashes are taken here too, so no locator delivery hashes on the world thread.
+                submitRender("self", () -> DynamicMinimapHud.rememberArrowHashes(DynamicMinimapRenderer.selfArrows(colours)));
+                return;
+            }
             if (!DynamicAssetPublisher.deliverShared(this.playerRef, path, arrows[bucket])) return;
             this.selfArrowDelivered[bucket] = true;
         }

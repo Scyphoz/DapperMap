@@ -73,7 +73,8 @@ public final class NativeWorldMapIntegration {
     private static final int MAJOR_MARKER_SIZE = 24;
     private static final int BETTERMAP_MARKER_SIZE = 20;
     private static final Map<String, byte[]> ICON_BYTES = new ConcurrentHashMap<>();
-    private static final Map<String, byte[]> TINTED_ICON_BYTES = new ConcurrentHashMap<>();
+    /** Tinted icons shared by every player; the least recently used is dropped (render pool only). */
+    private static final Map<String, byte[]> TINTED_ICON_BYTES = DapperMapUtil.lruMap(256, true);
     /** Longest wait for a common asset's bytes to load; render pool only, never the world thread. */
     private static final long ICON_LOAD_TIMEOUT_MS = 2000L;
     private static volatile Map<String, String> filenameIndex;
@@ -505,7 +506,7 @@ public final class NativeWorldMapIntegration {
         if (tinted != null) return tinted;
         tinted = DapperMapUtil.tintPng(source, rgb);
         if (tinted == null || tinted.length == 0) return null;
-        DapperMapUtil.putBounded(TINTED_ICON_BYTES, cacheKey, tinted, 256);
+        TINTED_ICON_BYTES.put(cacheKey, tinted);
         return tinted;
     }
 

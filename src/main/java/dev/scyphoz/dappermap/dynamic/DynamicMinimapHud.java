@@ -1332,8 +1332,10 @@ public final class DynamicMinimapHud extends CustomUIHud {
 
     /** An off-thread render of overlay parts that weren't cached is queued or running. */
     private volatile boolean overlayPrepareQueued;
-    /** The last off-thread overlay render produced nothing: draw inline once rather than loop. */
-    private volatile boolean overlayPrepareFailed;
+    /** Off-thread overlay renders in a row that produced nothing (busy-pool refusals don't count). */
+    private volatile int overlayPrepareFailures;
+    /** After this many failures the layout change goes ahead with the images already on screen. */
+    private static final int OVERLAY_PREPARE_ATTEMPTS = 2;
     /** Which layout a set of overlay parts was drawn for (the settings part matches INITIAL_OVERLAYS). */
     private record OverlayLayoutKey(InitialOverlayKey settings, boolean initial, int mapSize,
                                     int panelHeight, int gap, double angle) { }
@@ -1343,15 +1345,14 @@ public final class DynamicMinimapHud extends CustomUIHud {
      * shared-cache eviction in between can't cause another miss. Used once, then cleared.
      */
     private volatile PreparedOverlay preparedOverlay;
-    /** When the pending layout first missed (0: none). Past 2.5 s it is drawn inline so it always lands. */
-    private long overlayPendingSinceMs;
-    private static final long OVERLAY_INLINE_AFTER_MS = 2500L;
 
     /**
      * Publishes the overlay, compass ring and bezel for the current layout. Returns false when
      * their images weren't cached: they are then drawn on the render pool and the caller retries
      * on a later tick (applyPendingLayout keeps the layout change pending until then).
      * {@code allowInlineRender} draws a miss immediately instead (only before the HUD is shown).
+     * A HUD on screen never draws here, however busy the render pool is: keeping the old overlay a
+     * little longer is better than holding up the whole world for 25-80 ms.
      */
     private boolean publishOverlayAsset(boolean updateClient, boolean allowInlineRender) {
         if (updateClient && this.built) {
@@ -1368,27 +1369,26 @@ public final class DynamicMinimapHud extends CustomUIHud {
         boolean initial = this.frameAngle == 0.0D
                 && INITIAL_COORDS.equals(this.coordsText) && INITIAL_COMPASS.equals(this.compassText)
                 && INITIAL_CLOCK.equals(this.clockText) && INITIAL_BIOME.equals(this.biomeText);
-        long now = System.currentTimeMillis();
-        boolean inline = allowInlineRender || this.overlayPrepareFailed
-                || (this.overlayPendingSinceMs != 0L && now - this.overlayPendingSinceMs > OVERLAY_INLINE_AFTER_MS);
         var key = new OverlayLayoutKey(initialOverlayKey(this.settings), initial, this.logicalUiSize,
                 this.readoutHeight(), this.readoutGap(), this.frameAngle);
         var handed = this.preparedOverlay;
         this.preparedOverlay = null;
         var overlay = handed != null && handed.key().equals(key) ? handed.parts()
                 : initial
-                ? (inline ? initialOverlay(this.settings) : INITIAL_OVERLAYS.get(key.settings()))
-                : inline ? DynamicMinimapRenderer.renderNativeHudParts(this.settings, this.logicalUiSize, this.frameAngle)
+                ? (allowInlineRender ? initialOverlay(this.settings) : INITIAL_OVERLAYS.get(key.settings()))
+                : allowInlineRender ? DynamicMinimapRenderer.renderNativeHudParts(this.settings, this.logicalUiSize, this.frameAngle)
                 : DynamicMinimapRenderer.cachedNativeHudParts(this.settings, this.logicalUiSize, this.frameAngle);
-        this.overlayPrepareFailed = false;
         if (overlay == null) {
-            if (!inline) {
-                if (this.overlayPendingSinceMs == 0L) this.overlayPendingSinceMs = now;
-                this.queueOverlayPrepare(key); // A busy pool is simply retried next tick.
-            } else this.overlayPendingSinceMs = 0L;
-            return inline; // An inline failure is not retried; a miss is.
+            if (allowInlineRender) return true; // An inline failure is not retried.
+            if (this.overlayPrepareFailures >= OVERLAY_PREPARE_ATTEMPTS) {
+                // It can't be drawn: let the layout change land rather than wait for ever.
+                this.overlayPrepareFailures = 0;
+                return true;
+            }
+            this.queueOverlayPrepare(key); // A busy pool is simply retried next tick.
+            return false;
         }
-        this.overlayPendingSinceMs = 0L;
+        this.overlayPrepareFailures = 0;
         var readout = DynamicAssetPublisher.prepareShared(this.overlayPath, overlay.readout());
         var frame = DynamicAssetPublisher.prepareShared(this.framePath, overlay.frame());
         var bezel = DynamicAssetPublisher.prepareShared(this.bezelPath, overlay.bezel());
@@ -1415,17 +1415,20 @@ public final class DynamicMinimapHud extends CustomUIHud {
         this.overlayPrepareQueued = true;
         DynamicMinimapSetting snapshot = this.settings.copy();
         if (!DynamicMinimapSession.renderAsync(() -> {
+            boolean drawn = false;
             try {
                 var parts = key.initial() ? initialOverlay(snapshot)
                         : DynamicMinimapRenderer.renderNativeHudParts(snapshot, key.mapSize(), key.angle());
-                if (parts == null) this.overlayPrepareFailed = true;
-                else {
+                if (parts != null) {
                     // Hash the parts here, so publishOverlayAsset's prepareShared finds them remembered
                     // instead of running SHA-256 on the world thread.
                     rememberParts(parts);
                     this.preparedOverlay = new PreparedOverlay(key, parts);
+                    drawn = true;
                 }
             } finally {
+                // Nothing drawn, or an exception. One job runs at a time, so nothing else adds to this.
+                if (!drawn) this.overlayPrepareFailures++;
                 this.overlayPrepareQueued = false; // The next tick's applyPendingLayout publishes it.
             }
         })) this.overlayPrepareQueued = false; // Render pool busy: retried on a later tick.

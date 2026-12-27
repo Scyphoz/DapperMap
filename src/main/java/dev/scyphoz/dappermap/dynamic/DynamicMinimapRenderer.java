@@ -1759,8 +1759,14 @@ public final class DynamicMinimapRenderer {
 
     /** Locator headings: 5° steps are visually smooth at HUD arrow sizes (18–36 px). */
     public static final int SELF_ARROW_BUCKETS = 72;
-    /** Complete locator image sets keyed by locator RGB; shared by every player using that colour. */
-    private static final Map<Integer, byte[][]> ARROW_SETS = new ConcurrentHashMap<>();
+    /** Locator colours kept ready (~60 KB each, so under 4 MB in all). */
+    private static final int ARROW_SET_LIMIT = 64;
+    /**
+     * Complete locator image sets keyed by locator RGB; shared by every player using that colour.
+     * The least recently used colour is dropped (it was emptied at 16, which stopped every arrow
+     * until its set was drawn again once more colours than that were in use).
+     */
+    private static final Map<Integer, byte[][]> ARROW_SETS = DapperMapUtil.lruMap(ARROW_SET_LIMIT, true);
 
     /** Non-blocking lookup of a ready locator set, or null if it has not been rendered yet. */
     public static byte[][] cachedSelfArrows(DynamicMinimapColours colours) {
@@ -1777,7 +1783,6 @@ public final class DynamicMinimapRenderer {
             set[bucket] = renderSelfArrow(selfArrowAngle(bucket), colours);
             if (set[bucket] == null) return null;
         }
-        if (ARROW_SETS.size() >= 16) ARROW_SETS.clear(); // Bounded: ~60 KB per colour.
         byte[][] raced = ARROW_SETS.putIfAbsent(rgb, set);
         return raced != null ? raced : set;
     }
