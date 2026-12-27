@@ -88,7 +88,7 @@ public final class DynamicMinimapSession {
         return () -> {
             long start = System.nanoTime();
             try { work.run(); }
-            finally { DapperMapServerLoad.recordRender(System.nanoTime() - start); }
+            finally { DapperMapServerLoad.Timing.RENDER.record(start); }
         };
     }
 
@@ -211,12 +211,18 @@ public final class DynamicMinimapSession {
      * replaces older.
      */
     private void queueWorldTask(World world, String kind, AtomicReference<Runnable> next) {
+        // Timed for the admin stats: ticks are HUD updates, every other kind delivers a render's result.
+        var timing = kind.equals("tick") ? DapperMapServerLoad.Timing.UPDATE : DapperMapServerLoad.Timing.DELIVERY;
         try {
             world.execute(labelled(kind, () -> {
                 Runnable latest = next.getAndSet(RUNNING);
                 try {
                     if (latest != null && latest != RUNNING && this.worldTaskAllowed(kind) && currentWorld() == world
-                            && (kind.equals("tick") || world == lastObservedWorld)) latest.run();
+                            && (kind.equals("tick") || world == lastObservedWorld)) {
+                        long start = System.nanoTime();
+                        try { latest.run(); }
+                        finally { timing.record(start); }
+                    }
                 } finally {
                     // Newer work arrived while this ran: run it in a fresh task (ticks are dropped).
                     if (!next.compareAndSet(RUNNING, null)) {
@@ -1919,6 +1925,7 @@ public final class DynamicMinimapSession {
             Player player
     ) {
         List<DynamicMinimapMarker> markers;
+        long scanStart = System.nanoTime();
         try {
             markers = DynamicEntityScanner.scan(
                     store,
@@ -1935,6 +1942,7 @@ public final class DynamicMinimapSession {
             DapperMapUtil.logFailure("creature scan", failure);
             markers = new ArrayList<>();
         }
+        DapperMapServerLoad.Timing.SCAN.record(scanStart); // Admin stats.
 
         // One provider pass serves Hytale world-map markers, BetterMap waypoints (BetterMap
         // replaces Hytale's waypoint providers with its own) and death markers (Hytale's own
