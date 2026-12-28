@@ -34,6 +34,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -532,7 +533,12 @@ public final class NativeWorldMapIntegration {
     private static byte[] registryBytes(String path) {
         byte[] cached = ICON_BYTES.get(path);
         if (cached != null) return cached;
-        byte[] bytes = DapperMapUtil.commonAssetBytes(path, ICON_LOAD_TIMEOUT_MS);
+        byte[] bytes;
+        try {
+            bytes = DapperMapUtil.commonAssetBytes(path, ICON_LOAD_TIMEOUT_MS);
+        } catch (TimeoutException slow) {
+            return null; // Nothing is cached, so the caller's next try loads it again.
+        }
         if (bytes == null) return null;
         DapperMapUtil.putBounded(ICON_BYTES, path, bytes, 256);
         return bytes;

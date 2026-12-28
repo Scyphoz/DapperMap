@@ -46,6 +46,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.zip.CRC32;
@@ -641,11 +642,13 @@ public final class DapperMapUtil {
     }
 
     /**
-     * Bytes of a Hytale common asset (including mod-pack assets), or null when absent, empty or
-     * not loaded in time. Asset blobs are only weakly cached and may reload asynchronously, so
-     * this waits up to {@code timeoutMs}: render pool only, never on a world thread.
+     * Bytes of a Hytale common asset (including mod-pack assets), or null when absent or empty.
+     * Asset blobs are only weakly cached and may reload asynchronously, so this waits up to
+     * {@code timeoutMs}: render pool only, never on a world thread.
+     *
+     * @throws TimeoutException when the asset exists but didn't load in time; it may later
      */
-    public static byte[] commonAssetBytes(String name, long timeoutMs) {
+    public static byte[] commonAssetBytes(String name, long timeoutMs) throws TimeoutException {
         try {
             CommonAsset asset = CommonAssetRegistry.getByName(name);
             if (asset == null) return null;
@@ -654,6 +657,8 @@ public final class DapperMapUtil {
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return null;
+        } catch (TimeoutException slow) {
+            throw slow;
         } catch (Exception ignored) {
             return null;
         }

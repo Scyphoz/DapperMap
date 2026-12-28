@@ -47,6 +47,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
@@ -123,8 +124,21 @@ public final class DynamicCreatureIcons {
     private static final ConcurrentHashMap<String, Source> SOURCES = new ConcurrentHashMap<>();
     /** Bumped whenever SOURCES is cleared; per-viewer key caches then register their creatures again. */
     private static final AtomicInteger sourcesGeneration = new AtomicInteger();
-    /** A creature's uncoloured icon: 2x canvas PNG, and whether it is a face "sticker" or an initials disc. */
-    private record Base(byte[] png, boolean sticker) { }
+    /**
+     * A creature's uncoloured icon: 2x canvas PNG, and whether it is a face "sticker" or an initials disc.
+     * {@code attempt} is 0 for a finished icon. Otherwise a game file wasn't loaded in time, so it may lack
+     * parts: it is the {@code attempt}-th such drawing and is drawn again from {@code retryAt}.
+     */
+    private record Base(byte[] png, boolean sticker, int attempt, long retryAt) {
+        /** Will be replaced by a better drawing if its files load. */
+        boolean temporary() { return attempt > 0 && attempt <= SLOW_RETRIES; }
+        boolean retryDue() { return temporary() && System.currentTimeMillis() >= retryAt; }
+    }
+    /** Time between drawings of an icon whose files loaded too slowly, and how often it is drawn again. */
+    static final long SLOW_RETRY_MS = 10_000L;
+    private static final int SLOW_RETRIES = 5;
+    /** Set when a file wasn't loaded in time, so the drawing in progress on this thread may lack parts. */
+    private static final ThreadLocal<Boolean> LOADED_SLOWLY = ThreadLocal.withInitial(() -> false);
     /** Icon key -> uncoloured base (shared by all players). Bounded: ~10-15 KB each. */
     private static final Map<String, Base> BASES = DapperMapUtil.lruMap(256, true);
     /** Icon key + edge colour -> finished, hashed PNG (shared; per-player paths via withPath). ~3-6 KB each. */
@@ -574,39 +588,102 @@ public final class DynamicCreatureIcons {
         String variant = key + "-" + hex;
         DynamicAssetPublisher.PreparedAsset shared = ICONS.get(variant);
         if (shared == null) {
-            Base base = BASES.get(key);
-            if (base == null) {
-                Source source = SOURCES.get(key); // Null when SOURCES was cleared (bounded).
-                // One render per creature type. A second request doesn't wait (which would park
-                // a shared render thread for the whole model render): it returns BUSY and the
-                // caller simply asks again on a later projection.
-                Object mine = new Object();
-                if (BUILDING.putIfAbsent(key, mine) != null) return BUSY;
-                try {
-                    base = BASES.get(key);
-                    if (base == null) {
-                        if (source == null) return null;
-                        // Saved from an earlier server run with the same model/texture files?
-                        // Skips the 15-60 ms model render. The file name includes the assets'
-                        // content hashes, so an updated asset pack redraws the icon.
-                        String content = contentHash(source);
-                        base = loadCachedBase(key, content);
-                        if (base == null) {
-                            base = renderBase(source);
-                            if (base == null) return null;
-                            storeCachedBase(key, content, base);
-                        }
-                        BASES.put(key, base);
-                    }
-                } finally {
-                    BUILDING.remove(key, mine);
-                }
+            Base base = baseFor(key);
+            if (base == BUSY_BASE) return BUSY;
+            if (base == null) return null;
+            // An unfinished icon gets its own name, so the finished one is a new image to clients.
+            if (base.attempt() > 0) {
+                variant += (base.temporary() ? TEMPORARY : "-partial") + base.attempt();
+                shared = ICONS.get(variant);
             }
-            shared = DynamicAssetPublisher.prepare("UI/DapperMap/creature-" + variant + ".png", colourise(base, rgb));
-            if (shared == null) return null;
-            ICONS.put(variant, shared);
+            if (shared == null) {
+                shared = DynamicAssetPublisher.prepare("UI/DapperMap/creature-" + variant + ".png", colourise(base, rgb));
+                if (shared == null) return null;
+                ICONS.put(variant, shared);
+            }
         }
         return shared.withPath(pathPrefix + playerSlug + "-" + variant + ".png");
+    }
+
+    /** In the names of icons that will be replaced once their files have loaded. */
+    private static final String TEMPORARY = "-retry";
+
+    /** Whether an icon may lack parts and should be asked for again after {@link #SLOW_RETRY_MS}. */
+    static boolean isTemporary(DynamicAssetPublisher.PreparedAsset asset) {
+        return asset != null && asset.path().contains(TEMPORARY);
+    }
+
+    /** Returned by {@link #baseFor} while another render thread is building the same base icon. */
+    private static final Base BUSY_BASE = new Base(new byte[0], false, 0, 0L);
+
+    /**
+     * A key's uncoloured base icon: from memory, the disk cache, or drawn now. {@link #BUSY_BASE}
+     * while another thread is drawing it; null when it can't be drawn. Render pool only.
+     */
+    private static Base baseFor(String key) {
+        Base base = BASES.get(key);
+        if (base != null && !base.retryDue()) return base;
+        Source source = SOURCES.get(key); // Null when SOURCES was cleared (bounded).
+        // One render per creature type. A second request doesn't wait (which would park
+        // a shared render thread for the whole model render): it returns BUSY_BASE and the
+        // caller simply asks again on a later projection.
+        Object mine = new Object();
+        if (BUILDING.putIfAbsent(key, mine) != null) return base != null ? base : BUSY_BASE;
+        try {
+            Base unfinished = BASES.get(key); // Null unless an earlier drawing may lack parts.
+            base = unfinished;
+            if (base == null || base.retryDue()) {
+                if (source == null) return unfinished;
+                // Saved from an earlier server run with the same model/texture files?
+                // Skips the 15-60 ms model render. The file name includes the assets'
+                // content hashes, so an updated asset pack redraws the icon.
+                String content = contentHash(source);
+                base = loadCachedBase(key, content);
+                if (base == null) {
+                    base = renderBase(source);
+                    if (base == null) return unfinished;
+                    if (base.attempt() > 0 && unfinished != null)
+                        base = new Base(base.png(), base.sticker(), unfinished.attempt() + 1, base.retryAt());
+                    storeCachedBase(key, content, base);
+                }
+                BASES.put(key, base);
+            }
+            return base;
+        } finally {
+            BUILDING.remove(key, mine);
+        }
+    }
+
+    /**
+     * Uncoloured creature face for other mods (see DapperMapIcons): the same shared image the
+     * minimap's icons are made from. Null while its files are loading slowly. Never call on a world thread.
+     */
+    public static byte[] creatureFace(String role, Model model) {
+        return sharedFace(register(role, model));
+    }
+
+    /** Uncoloured player head for other mods, with the given helmet (null: none). Never call on a world thread. */
+    public static byte[] playerFace(String username, com.hypixel.hytale.protocol.PlayerSkin skin, String helmetItemId) {
+        return sharedFace(registerPlayer(username, skin, helmetItemId));
+    }
+
+    /** Longest wait for a face the minimap is drawing at the same moment (a render takes 15-60 ms). */
+    private static final long SHARED_FACE_WAIT_MS = 3000L;
+
+    private static byte[] sharedFace(String key) {
+        long deadline = System.currentTimeMillis() + SHARED_FACE_WAIT_MS;
+        Base base;
+        while ((base = baseFor(key)) == BUSY_BASE) {
+            if (System.currentTimeMillis() > deadline) return null;
+            try {
+                Thread.sleep(20L);
+            } catch (InterruptedException stopping) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+        }
+        // Other mods keep what they get, so they never get an icon that may lack parts.
+        return base == null || base.attempt() > 0 ? null : base.png().clone(); // The shared array must never be changed.
     }
 
     /** Path prefix of every per-player creature icon ("...creature-<player>-<key>-<RRGGBB>.png"). */
@@ -634,8 +711,9 @@ public final class DynamicCreatureIcons {
      * v3: depth-buffered model drawing (older icons are redrawn once, then pruned).
      * v4: shape offsets also move a node's children (as the game places them).
      * v5: mirrored and turned textures are read the way the game reads them.
+     * v6: icons drawn while a file was loading slowly are no longer saved (older ones may lack parts).
      */
-    private static final String CACHE_VERSION = "v5";
+    private static final String CACHE_VERSION = "v6";
     /** Largest file accepted from the cache (a base icon is ~10-15 KB). */
     private static final int CACHE_FILE_LIMIT = 512 * 1024;
     private static final byte[] PNG_SIGNATURE = {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
@@ -727,19 +805,19 @@ public final class DynamicCreatureIcons {
             // Recently used icons are kept when the cache is pruned (oldest first).
             Files.setLastModifiedTime(file, FileTime.fromMillis(System.currentTimeMillis()));
             CACHE_HITS.incrementAndGet();
-            return new Base(png, true);
+            return new Base(png, true, 0, 0L);
         } catch (IOException | RuntimeException ignored) {
             return null;
         }
     }
 
     /**
-     * Saves a face icon. Initials badges are not saved: they can be the result of a model that
-     * failed to load in time, and should get another chance after a restart. Render pool only.
+     * Saves a finished face icon. Initials badges, and icons that may lack a part whose file didn't
+     * load in time, are not saved: they get another chance after a restart. Render pool only.
      */
     private static void storeCachedBase(String key, String content, Base base) {
         Path file = cacheFile(key, content);
-        if (file == null || base == null || !base.sticker() || base.png().length > CACHE_FILE_LIMIT) return;
+        if (file == null || base == null || !base.sticker() || base.attempt() > 0 || base.png().length > CACHE_FILE_LIMIT) return;
         try {
             // Atomic where the file system supports it, so a reader never sees half a file.
             DapperMapUtil.writeAtomically(file, base.png());
@@ -803,14 +881,17 @@ public final class DynamicCreatureIcons {
 
     /** Model face, then portrait crop, then initials; returned uncoloured. */
     static Base renderBase(Source source) {
+        LOADED_SLOWLY.set(false);
         BufferedImage face = null;
         try { face = ModelFace.render(source); } catch (RuntimeException | LinkageError ignored) { }
         if (face == null) {
             // Players have no generated portrait: a missing head goes straight to their initials.
             if (!isPlayer(source)) try { face = portrait(source); } catch (RuntimeException | LinkageError ignored) { }
-            reportFallback(source, face != null);
+            if (!LOADED_SLOWLY.get()) reportFallback(source, face != null);
         }
-        return base(face, initials(source));
+        Base base = base(face, initials(source));
+        return base == null || !LOADED_SLOWLY.get() ? base
+                : new Base(base.png(), base.sticker(), 1, System.currentTimeMillis() + SLOW_RETRY_MS);
     }
 
     /** Logs once per creature type when no model face could be drawn (helps check mod packs). */
@@ -873,7 +954,7 @@ public final class DynamicCreatureIcons {
         }
         if (trimmed != null) outline(canvas, DARK_OUTLINE, DARK_EDGE, null);
         byte[] png = DapperMapUtil.encodePng(canvas, 2048);
-        return png == null ? null : new Base(png, trimmed != null);
+        return png == null ? null : new Base(png, trimmed != null, 0, 0L);
     }
 
     /** Adds the threat-colour edge (sticker) or ring (initials disc), then downscales to ICON_PX. */
@@ -1548,7 +1629,12 @@ public final class DynamicCreatureIcons {
     /** Bytes of a Hytale common asset (including mod-pack assets). Bounded wait; render pool only. */
     static byte[] commonBytes(String path) {
         String name = commonName(path);
-        return name == null ? null : DapperMapUtil.commonAssetBytes(name, LOAD_TIMEOUT_MS);
+        try {
+            return name == null ? null : DapperMapUtil.commonAssetBytes(name, LOAD_TIMEOUT_MS);
+        } catch (TimeoutException slow) {
+            LOADED_SLOWLY.set(true);
+            return null;
+        }
     }
 
     /** Common asset name for a model/texture path, or null for none or an unsafe path. */

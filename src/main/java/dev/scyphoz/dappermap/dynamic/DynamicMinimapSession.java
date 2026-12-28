@@ -462,6 +462,11 @@ public final class DynamicMinimapSession {
     private volatile long markerAssetGeneration;
     /** Icons whose preparation failed, with the failure time, to avoid retry storms. */
     private final ConcurrentMap<MarkerAssetKey, Long> failedMarkerAssets = new ConcurrentHashMap<>();
+    /**
+     * When to ask again for an icon that may lack parts, because its files loaded too slowly. Until
+     * the new one is ready {@link #creatureIconFallback} keeps showing the old one.
+     */
+    private final ConcurrentMap<MarkerAssetKey, Long> temporaryMarkerAssets = new ConcurrentHashMap<>();
     private static final long FAILED_ICON_RETRY_MS = 30000L;
     /** Last icon path shown per creature type, used while a new colour variant is prepared. */
     private final Map<String, String> creatureIconFallback = DapperMapUtil.lruMap(256, false);
@@ -479,6 +484,7 @@ public final class DynamicMinimapSession {
         ++this.markerAssetGeneration;
         this.markerAssets.clear();
         this.preparedMarkerAssets.clear();
+        this.temporaryMarkerAssets.clear();
         this.failedMarkerAssets.clear(); // New generation (teleport/colours): allow a fresh attempt.
         this.creatureIconFallback.clear(); // The client may no longer hold those images.
         // Pending jobs finish naturally; their generation check rejects stale results.
@@ -516,6 +522,7 @@ public final class DynamicMinimapSession {
         if (marker.style == Style.DOT && marker.color == null) return null;
         DynamicMinimapColours palette = this.settings.colours;
         MarkerAssetKey key = new MarkerAssetKey(marker.style, marker.assetPath, rgb);
+        this.dropExpiredTemporary(key);
         String ready = this.markerAssets.get(key);
         if (ready != null) return ready;
         DynamicAssetPublisher.PreparedAsset prepared = this.preparedMarkerAssets.get(key);
@@ -585,7 +592,21 @@ public final class DynamicMinimapSession {
     /** Bound on prepared-but-unsent icons (several threat colours per creature type on screen). */
     private static final int PREPARED_LIMIT = 512;
 
+    /** Forgets a temporary icon once it is time to ask for a better one. */
+    private void dropExpiredTemporary(MarkerAssetKey key) {
+        if (this.temporaryMarkerAssets.isEmpty()) return; // Nearly always.
+        Long retryAt = this.temporaryMarkerAssets.get(key);
+        if (retryAt == null || System.currentTimeMillis() < retryAt) return;
+        this.temporaryMarkerAssets.remove(key);
+        this.preparedMarkerAssets.remove(key);
+        this.markerAssets.remove(key);
+    }
+
     private void putPrepared(MarkerAssetKey key, DynamicAssetPublisher.PreparedAsset asset) {
+        if (DynamicCreatureIcons.isTemporary(asset)) {
+            DapperMapUtil.putBounded(this.temporaryMarkerAssets, key,
+                    System.currentTimeMillis() + DynamicCreatureIcons.SLOW_RETRY_MS, PREPARED_LIMIT);
+        }
         DapperMapUtil.putBounded(this.preparedMarkerAssets, key, asset, PREPARED_LIMIT);
     }
 
