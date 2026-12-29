@@ -10,3 +10,21 @@ run/
 .project
 .settings/
 .vscode
+
+# OS-specific
+.DS_Store
+__MACOSX/
+Thumbs.db
+
+# Local config
+local.properties
+
+# Hytale files: large, and not ours to share
+HytaleServer.jar
+Assets.zip
+
+# Kept separate from the project for now
+AGENTS.md
+PROGRESS.md
+NOTES.md
+docs/
